@@ -7810,7 +7810,8 @@ show_install_cmd() {
 print_install_cmd_path() {
     local _f="$SINGBOX_FOLDER_PATH/install_cmd.txt"
     if [ -s "$_f" ]; then
-        yellow "📄 安装命令路径: $_f"
+        # 输出可复制的命令：复制到别处执行即可查看安装命令内容
+        yellow "📄 安装命令路径: cat $_f"
     else
         yellow "📄 安装命令路径: 暂无记录（执行 ins / rep 后生成：${_f}）"
     fi
