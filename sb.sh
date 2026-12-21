@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================== 作者和版本信息 ==================
-VERSION="3.2.96(2026-12-21)"
+VERSION="3.2.97(2026-12-21)"
 AUTHOR="littleDoraemon"
 # ================== 作者和版本信息 结束 ==============
 
@@ -6626,7 +6626,10 @@ ins() {
     # =====================================================
     # 1. 安装并启动 sing-box
     # =====================================================
-    installsb
+    if ! installsb; then
+        red "❌ Sing-box 配置生成失败，已中止安装（详见上方提示）"
+        return 1
+    fi
     set_sbyx
     if ! sbbout; then
         red "❌ sing-box 服务启动失败，已中止安装（详见上方提示）"
@@ -7749,7 +7752,8 @@ _regen_links_body() {
         echo
     fi
 
-    update_subscription_file
+    local _sub_rc=0
+    update_subscription_file || _sub_rc=$?
 
     # jh.txt 内含全部节点口令，收紧权限
     chmod 600 "$SINGBOX_FOLDER_PATH/jh.txt" 2>/dev/null || true
@@ -7759,6 +7763,7 @@ _regen_links_body() {
     if [ -s "$SINGBOX_FOLDER_PATH/jh.txt" ]; then
         submerge_auto_report || true
     fi
+    return "$_sub_rc"
 }
 
 # SNI/端口等配置修改后统一调用：先刷新订阅，最后重启 sing-box 使新配置生效
@@ -12772,7 +12777,10 @@ edit_protocol_proxy() {
               + (if $add_direct == 1 then ($cleaned + [{inbound: [$p], outbound: "direct"}]) else $cleaned end)
               + $resolve
         ' "$sbj" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
-            sbrestart
+            if ! sbrestart; then
+                red "❌ 配置已更新，但服务重启失败，请查看上方提示/日志"
+                menu_pause; return
+            fi
             green "✅ $_tag 已改为直连（原IP出口）"
         else
             red "❌ 写入 sb.json 失败，配置未更新，请检查磁盘空间或权限。"
@@ -12811,8 +12819,11 @@ edit_protocol_proxy() {
              end)
           + $resolve
     ' "$sbj" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
-        sbrestart
-        green "✅ $_tag 已改用代理: $_p"
+        if ! sbrestart; then
+            red "❌ 配置已更新，但服务重启失败，请查看上方提示/日志"
+        else
+            green "✅ $_tag 已改用代理: $_p"
+        fi
     else
         red "❌ 写入 sb.json 失败，配置未更新，请检查磁盘空间或权限。"
     fi
@@ -12921,7 +12932,10 @@ add_rule_menu() {
     fi
     rm -f "$tmpj" 2> /dev/null || true
 
-    sbrestart
+    if ! sbrestart; then
+        red "❌ 配置已更新，但服务重启失败，请查看上方提示/日志"
+        menu_pause; return
+    fi
     green "'${rule_tag}' 已分流至出站 '${selected_out}'"
     menu_pause
 }
@@ -13097,7 +13111,11 @@ add_socks5_proxy() {
         return
     fi
 
-    sbrestart
+    if ! sbrestart; then
+        red "❌ 代理出站已写入，但服务重启失败，请查看上方提示/日志"
+        menu_pause
+        return
+    fi
     green "$_tag 代理出站已添加"
     reading "是否为此代理指定附着的协议？(y/n，直接回车=否): " _attach_now
     if [[ "$_attach_now" =~ ^[yY]$ ]]; then
@@ -13290,11 +13308,14 @@ attach_socks5_proxy() {
             .route.rules = $sniff + $splits + $resolve
           end
     ' "$sbj" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
-        sbrestart
-        if [ "$_attach_input" = "0" ]; then
-            green "✅ $_tag 关联已清除"
+        if ! sbrestart; then
+            red "❌ 配置已更新，但服务重启失败，请查看上方提示/日志"
         else
-            green "✅ $_tag 已附着到: ${_selected[*]}"
+            if [ "$_attach_input" = "0" ]; then
+                green "✅ $_tag 关联已清除"
+            else
+                green "✅ $_tag 已附着到: ${_selected[*]}"
+            fi
         fi
         if [ ${#_failed[@]} -gt 0 ]; then
             yellow "⚠️ 以下协议未附着（已跳过）: ${_failed[*]}"
@@ -13347,7 +13368,10 @@ set_global_outbound() {
         red "❌ 写入 sb.json 失败，全局代理未设置"
         menu_pause; return
     fi
-    sbrestart
+    if ! sbrestart; then
+        red "❌ 配置已更新，但服务重启失败，请查看上方提示/日志"
+        menu_pause; return
+    fi
     green "已设置全局代理出站：$_selected_out"
     yellow "所有流量将通过 $_selected_out 转发，如需恢复请选择「恢复服务器原IP出站」"
     menu_pause
@@ -13378,7 +13402,10 @@ restore_direct_outbound() {
         red "❌ 写入 sb.json 失败，未恢复默认路由"
         menu_pause; return
     fi
-    sbrestart
+    if ! sbrestart; then
+        red "❌ 配置已更新，但服务重启失败，请查看上方提示/日志"
+        menu_pause; return
+    fi
     _sip=$(cat "$SINGBOX_FOLDER_PATH/server_ip" 2> /dev/null)
     if [ -n "$_sip" ]; then
         green "已恢复服务器原IP出站（${_sip}），所有流量走 direct。"
@@ -13814,7 +13841,7 @@ submerge_report() {
         yellow "   填法：sb report 菜单选 3 填写上报地址，或写进 $SUBMERGE_CONF"
         echo "   SUBMERGE_BASE=https://你的-sub-merge-域名"
         echo "   SUBMERGE_TOKEN=<上报凭证 REPORT_TOKEN>"
-        submerge_record fail "" "未配置上报地址" "" "" "$_now"
+        submerge_record fail "" "未配置上报地址" "" "$_now"
         return 1
     fi
 
@@ -13836,7 +13863,7 @@ submerge_report() {
     fi
     if [ ! -s "$SINGBOX_FOLDER_PATH/jh.txt" ]; then
         red "❌ 节点文件为空：$SINGBOX_FOLDER_PATH/jh.txt"
-        submerge_record fail "" "节点文件为空" "" "" "$_now"
+        submerge_record fail "" "节点文件为空" "" "$_now"
         yellow "   先装好节点（sb ins）或执行 sb sub 生成节点链接再上报"
         return 1
     fi
@@ -13852,7 +13879,7 @@ submerge_report() {
             rm -f "$_tmpf" 2> /dev/null
             red "❌ 排除协议（${_ex}）后没有可上报的节点"
             yellow "   要改排除项：sb report 菜单选 3，或改 $SUBMERGE_CONF 里的 SUBMERGE_EXCLUDE"
-            submerge_record fail "" "排除协议后没有节点（${_ex}）" "" "" "$_now"
+            submerge_record fail "" "排除协议后没有节点（${_ex}）" "" "$_now"
             return 1
         fi
         _srcfile="$_tmpf"
@@ -13862,7 +13889,7 @@ submerge_report() {
     if [ -z "$_b64" ]; then
         [ -n "$_tmpf" ] && rm -f "$_tmpf" 2> /dev/null
         red "❌ base64 编码失败（缺 openssl / base64？）"
-        submerge_record fail "" "base64 编码失败" "" "" "$_now"
+        submerge_record fail "" "base64 编码失败" "" "$_now"
         return 1
     fi
 
