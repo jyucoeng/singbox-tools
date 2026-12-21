@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================== 作者和版本信息 ==================
-VERSION="3.2.102(2026-12-22)"
+VERSION="3.2.103(2026-12-22)"
 AUTHOR="littleDoraemon"
 # ================== 作者和版本信息 结束 ==============
 
@@ -3759,12 +3759,22 @@ gen_self_signed_cert() {
 # 用法：sb_write_atomic <目标文件> <内容> [权限，如 600]
 sb_write_atomic() {
     local _f="$1" _v="$2" _mode="${3:-}" _t="${1}.tmp.$$"
-    if printf '%s\n' "$_v" > "$_t" 2> /dev/null; then
-        if [ -z "$_mode" ] || chmod "$_mode" "$_t" 2> /dev/null; then
-            if mv -f "$_t" "$_f" 2> /dev/null; then
-                return 0
-            fi
+    if [ -n "$_mode" ]; then
+        # 含口令/私钥的目标文件：临时文件创建起就用 umask 077，避免写入与 chmod 之间短暂可被其他本地用户读取
+        if ! ( umask 077; printf '%s\n' "$_v" > "$_t" ) 2> /dev/null; then
+            rm -f "$_t" 2> /dev/null
+            return 1
         fi
+        if ! chmod "$_mode" "$_t" 2> /dev/null; then
+            rm -f "$_t" 2> /dev/null
+            return 1
+        fi
+    elif ! printf '%s\n' "$_v" > "$_t" 2> /dev/null; then
+        rm -f "$_t" 2> /dev/null
+        return 1
+    fi
+    if mv -f "$_t" "$_f" 2> /dev/null; then
+        return 0
     fi
     rm -f "$_t" 2> /dev/null
     return 1
@@ -5782,8 +5792,19 @@ EOF
         rm -f "$_conf_new" 2> /dev/null || true
         return 1
     fi
+    # 端口文件与 nginx 配置必须一起生效：端口文件写入失败时恢复旧配置并返回错误，
+    # 否则新配置已经监听新端口、nginx_port 却仍记录旧端口，后续重启/订阅地址全对不上
+    if ! sb_write_atomic "$SINGBOX_FOLDER_PATH/nginx_port" "$port"; then
+        red "❌ 写入 Nginx 端口文件失败：$SINGBOX_FOLDER_PATH/nginx_port"
+        if [ "$_had_conf" = "1" ] && [ -n "$_conf_bak" ]; then
+            mv -f "$_conf_bak" "$conf" 2> /dev/null || true
+        elif [ "$_had_conf" != "1" ]; then
+            rm -f "$conf" 2> /dev/null || true
+        fi
+        rm -f "$_conf_new" 2> /dev/null || true
+        return 1
+    fi
     [ -n "$_conf_bak" ] && rm -f "$_conf_bak" 2> /dev/null || true
-    echo "$port" > "$SINGBOX_FOLDER_PATH/nginx_port"
 
 }
 
@@ -6761,7 +6782,10 @@ ensure_nginx_if_needed() {
         else
             purple "ℹ️ subscribe 未开启且未启用 Argo 和 ws_cdn，跳过 Nginx 安装/配置/启动"
         fi
-        rm -f "$SB_NGINX_SUB_CONF" "$SB_NGINX_PID" /var/www/singbox/sub.txt 2> /dev/null || true
+        if ! rm -f "$SB_NGINX_SUB_CONF" "$SB_NGINX_PID" /var/www/singbox/sub.txt 2> /dev/null; then
+            red "❌ 清理旧订阅配置/文件失败：$SB_NGINX_SUB_CONF 或 /var/www/singbox/sub.txt"
+            return 1
+        fi
         if _sb_nginx_unit_exists; then
             if has_systemd; then
                 systemctl disable "$SB_NGINX_SVC" > /dev/null 2>&1 || true
@@ -6938,7 +6962,7 @@ _ipv4_is_public() {
     return 0
 }
 
-# IPv6 是否是「公网可入站」地址：排除回环 / 链路本地 / ULA / 文档段
+# IPv6 是否是「公网可入站」地址：排除回环 / 链路本地 / ULA / 站点本地 / 组播 / 文档段
 _ipv6_is_global() {
     local _ip="${1:-}" _l
     printf '%s' "$_ip" | grep -q ':' || return 1
@@ -6947,6 +6971,8 @@ _ipv6_is_global() {
         :: | ::1) return 1 ;;
         fe8* | fe9* | fea* | feb*) return 1 ;;
         fc* | fd*) return 1 ;;
+        fec* | fed* | fee* | fef*) return 1 ;;
+        ff*) return 1 ;;
         2001:db8*) return 1 ;;
     esac
     return 0
@@ -6988,21 +7014,38 @@ EOF
 
     debug_log "【调试】pick_server_ip_for_install：去除乱七八糟的中括号后,server_ip=$server_ip"
 
-    # 7) 若 prefer_ip 为空/不合法：兜底抓公网（先 v4 再 v6，2 秒超时，wget 重试 2 次）
-    if [ -z "$server_ip" ] || ! is_valid_ip_simple "$server_ip"; then
+    # 7) 若 prefer_ip 为空/不合法：兜底抓公网（2 秒超时，wget 重试 2 次）
+    #    必须尊重显式 IP 偏好：ippz=4 只抓 IPv4、ippz=6 只抓 IPv6；自动模式才先 v4 再 v6。
+    #    旧实现无条件先 curl -s4 再 curl -s6，导致显式 ippz=4/6 在其地址族不可用时仍写入另一族地址。
+    if [ -z "$server_ip" ] || ! is_valid_ip_strict "$server_ip"; then
         debug_log "【调试】pick_server_ip_for_install：prefer_ip 为空或不合法，开始兜底抓公网"
-        local serip_raw
-        serip_raw="$(
-            (curl -s4m2 -k "$v46url" 2> /dev/null) || (wget -4 -qO- --timeout=2 --tries=2 "$v46url" 2> /dev/null)
-        )"
-        debug_log "【调试】pick_server_ip_for_install函数：由于prefer_ip 为空或不合法，开始兜底抓公网ipv4,serip_raw=$serip_raw"
-        if [ -z "$serip_raw" ]; then
-            debug_log "【调试】pick_server_ip_for_install函数：由于prefer_ip 为空或不合法，开始兜底抓公网ipv4,ipv4 为空，开始抓ipv6……"
-            serip_raw="$(
-                (curl -s6m2 -k "$v46url" 2> /dev/null) || (wget -6 -qO- --timeout=2 --tries=2 "$v46url" 2> /dev/null)
-            )"
-            debug_log "【调试】pick_server_ip_for_install函数：由于prefer_ip 为空或不合法，抓公网ipv6结束,serip_raw=$serip_raw"
-        fi
+        local serip_raw=""
+        case "$ipzz_local" in
+            4)
+                serip_raw="$(
+                    (curl -s4m2 -k "$v46url" 2> /dev/null) || (wget -4 -qO- --timeout=2 --tries=2 "$v46url" 2> /dev/null)
+                )"
+                debug_log "【调试】pick_server_ip_for_install：ippz=4，仅兜底抓公网 IPv4，serip_raw=$serip_raw"
+                ;;
+            6)
+                serip_raw="$(
+                    (curl -s6m2 -k "$v46url" 2> /dev/null) || (wget -6 -qO- --timeout=2 --tries=2 "$v46url" 2> /dev/null)
+                )"
+                debug_log "【调试】pick_server_ip_for_install：ippz=6，仅兜底抓公网 IPv6，serip_raw=$serip_raw"
+                ;;
+            *)
+                serip_raw="$(
+                    (curl -s4m2 -k "$v46url" 2> /dev/null) || (wget -4 -qO- --timeout=2 --tries=2 "$v46url" 2> /dev/null)
+                )"
+                debug_log "【调试】pick_server_ip_for_install：自动模式先兜底抓公网 IPv4，serip_raw=$serip_raw"
+                if [ -z "$serip_raw" ]; then
+                    serip_raw="$(
+                        (curl -s6m2 -k "$v46url" 2> /dev/null) || (wget -6 -qO- --timeout=2 --tries=2 "$v46url" 2> /dev/null)
+                    )"
+                    debug_log "【调试】pick_server_ip_for_install：IPv4 为空，抓公网 IPv6 结束，serip_raw=$serip_raw"
+                fi
+                ;;
+        esac
         server_ip="$(strip_ip_brackets_all "$serip_raw")"
         debug_log "【调试】pick_server_ip_for_install：最终抓取的公网IP,server_ip=$server_ip"
     fi
@@ -7014,14 +7057,14 @@ EOF
     #      - 自动：v4 命中 CDN 且有 v6 → 改用 v6；无 v6 → 保留 v4 并告警
     #      - 查询失败（ip-api 不可达）不影响装机，按原逻辑继续
     local _cdn_vendor=""
-    if [ -n "$server_ip" ] && is_valid_ip_simple "$server_ip" && ! printf '%s' "$server_ip" | grep -q ':'; then
+    if [ -n "$server_ip" ] && _is_valid_ipv4_strict "$server_ip"; then
         _cdn_vendor="$(_ip_cdn_vendor "$server_ip")" || _cdn_vendor=""
         if [ -n "$_cdn_vendor" ]; then
             debug_log "【调试】pick_server_ip_for_install：出口 IPv4 ${server_ip} 属于 ${_cdn_vendor}（CDN 厂商）"
             if [ "$ipzz_local" = "4" ]; then
                 yellow "⚠️ 出口 IPv4 ${server_ip} 属于 ${_cdn_vendor}（CDN 厂商），但已指定 ippz=4，仍按 IPv4 写入"
                 debug_log "【调试】pick_server_ip_for_install：ippz=4 显式指定，保留 IPv4 ${server_ip}"
-            elif [ -n "$v6_local" ] && is_valid_ip_simple "$v6_local"; then
+            elif [ -n "$v6_local" ] && _is_valid_ipv6_strict "$(strip_ip_brackets_all "$v6_local")"; then
                 yellow "⚠️ 出口 IPv4 ${server_ip} 属于 ${_cdn_vendor}（CDN 厂商），已改用 IPv6 ${v6_local}"
                 debug_log "【调试】pick_server_ip_for_install：v4 属于 CDN，改用 v6=${v6_local}"
                 server_ip="$(strip_ip_brackets_all "$v6_local")"
@@ -7044,7 +7087,7 @@ EOF
     out_norm="$(strip_ip_brackets_all "${out_ip:-}")"
     if is_valid_ip_strict "$out_norm"; then
         debug_log "【调试】pick_server_ip_for_install：out_ip经过处理格式后，out_norm=$out_norm"
-        if [ -z "$server_ip" ] || ! is_valid_ip_simple "$server_ip" || [ "$out_norm" != "$(strip_ip_brackets_all "$server_ip")" ]; then
+        if [ -z "$server_ip" ] || ! is_valid_ip_strict "$server_ip" || [ "$out_norm" != "$(strip_ip_brackets_all "$server_ip")" ]; then
             debug_log "【调试】pick_server_ip_for_install：out_ip合法且与server_ip不同，out_norm=${out_norm}，server_ip=${server_ip}"
             server_ip="$out_norm"
             # out_ip 是用户显式指定的，直接采用；但若是 CDN 地址要提示（否则节点连的是边缘节点）
@@ -7073,7 +7116,7 @@ EOF
     debug_log "【调试】pick_server_ip_for_install：最终选择的服务器IP，server_ip=$server_ip"
 
     # 9) 网络 / out_ip 都拿不到合法 IP 时，复用已有 server_ip 文件（无网络兜底）
-    if [ -z "$server_ip" ] || ! is_valid_ip_simple "$server_ip"; then
+    if [ -z "$server_ip" ] || ! is_valid_ip_strict "$server_ip"; then
         if [ -s "$SINGBOX_FOLDER_PATH/server_ip" ]; then
             local file_ip
             file_ip="$(cat "$SINGBOX_FOLDER_PATH/server_ip" 2>/dev/null || true)"
@@ -7115,13 +7158,13 @@ EOF
     _v6s="$(strip_ip_brackets_all "${v6_local:-}")"
     #   注意：只写「公网可入站」的地址。WARP 出口（Cloudflare/CDN 段）、CGNAT、私有段一律不写，
     #   否则"另一地址族"节点会打出一条永远连不上的死链；旧文件也要清掉，避免覆盖安装后继续用它。
-    if is_valid_ip_simple "$_v4s" && ! printf '%s' "$_v4s" | grep -q ':' && _ipv4_is_public "$_v4s"; then
+    if _is_valid_ipv4_strict "$_v4s" && _ipv4_is_public "$_v4s"; then
         sb_write_atomic "$SINGBOX_FOLDER_PATH/ip_v4" "$_v4s" || { red "❌ 写入 ip_v4 文件失败"; return 1; }
     else
         rm -f "$SINGBOX_FOLDER_PATH/ip_v4" 2> /dev/null
         debug_log "【调试】pick_server_ip_for_install：IPv4 ${_v4s:-空} 非公网可入站或检测失败（CGNAT/私有/CDN 段），已清除 ip_v4"
     fi
-    if is_valid_ip_simple "$_v6s" && printf '%s' "$_v6s" | grep -q ':' && _ipv6_is_global "$_v6s"; then
+    if _is_valid_ipv6_strict "$_v6s" && _ipv6_is_global "$_v6s"; then
         sb_write_atomic "$SINGBOX_FOLDER_PATH/ip_v6" "$_v6s" || { red "❌ 写入 ip_v6 文件失败"; return 1; }
     else
         rm -f "$SINGBOX_FOLDER_PATH/ip_v6" 2> /dev/null
@@ -7200,7 +7243,7 @@ EOF
     fi
 
     # F) 如果出口 IP 发生变化，打印变更提示
-    if [ -n "$current_server_ip" ] && is_valid_ip_simple "$current_server_ip"; then
+    if [ -n "$current_server_ip" ] && is_valid_ip_strict "$current_server_ip"; then
         local local_expected=""
 
         if echo "$current_server_ip" | grep -q ':'; then
@@ -8191,15 +8234,25 @@ strip_ip_brackets() {
 
 # 直连对外域名(direct_host)的 Cloudflare DNS 绑定提醒：A/AAAA 按 server_ip（真实对外 IP）类型自动算，并提醒关闭小黄云
 # 有 direct_host 才打印；无则静默。server_ip 文件里的地址就是直连链接实际使用的地址，即"真正要绑的 IP"。
+# 精确判断 sb.json 中是否存在指定 tag 的 inbound。
+# 不能对整份 JSON 做 grep：用户名、口令等字段里出现 "hy2-sb" 等字样会被误判成已安装该协议，
+# 随后生成缺少端口/凭据的残缺节点（甚至读取不存在的端口文件）。
+sb_inbound_exists() {
+    local _tag="${1:-}" _cfg="${2:-$SINGBOX_FOLDER_PATH/sb.json}"
+    [ -n "$_tag" ] && [ -s "$_cfg" ] || return 1
+    command -v jq > /dev/null 2>&1 || return 1
+    jq -e --arg t "$_tag" 'any(.inbounds[]?; .tag == $t)' "$_cfg" > /dev/null 2>&1
+}
+
 # 返回本机已安装的直连协议（按 inbound tag 判断，逗号分隔，如 hysteria2,tuic,socks5；均无则返回空）
 direct_installed_proto_list() {
     local _cfg="$SINGBOX_FOLDER_PATH/sb.json" _plist=""
     [ -s "$_cfg" ] || { printf '%s' ""; return 0; }
-    grep -q "hy2-sb"                  "$_cfg" 2>/dev/null && _plist="$_plist,hysteria2"
-    grep -q "tuic-sb"                 "$_cfg" 2>/dev/null && _plist="$_plist,tuic"
-    grep -q "vless-reality-vision-sb" "$_cfg" 2>/dev/null && _plist="$_plist,vless-reality"
-    grep -q "anytls-sb"               "$_cfg" 2>/dev/null && _plist="$_plist,anytls"
-    grep -q "socks5-sb"               "$_cfg" 2>/dev/null && _plist="$_plist,socks5"
+    sb_inbound_exists "hy2-sb"                  "$_cfg" && _plist="$_plist,hysteria2"
+    sb_inbound_exists "tuic-sb"                 "$_cfg" && _plist="$_plist,tuic"
+    sb_inbound_exists "vless-reality-vision-sb" "$_cfg" && _plist="$_plist,vless-reality"
+    sb_inbound_exists "anytls-sb"               "$_cfg" && _plist="$_plist,anytls"
+    sb_inbound_exists "socks5-sb"               "$_cfg" && _plist="$_plist,socks5"
     printf '%s' "${_plist#,}"
 }
 
@@ -8244,6 +8297,7 @@ print_direct_host_dns_hint() {
 
 # show nodes
 cip() {
+    local _gen_rc=0
     echo
     geo_prefetch
     if ! is_installed_sb; then
@@ -8258,7 +8312,7 @@ cip() {
     # 显示本机 v4/v6 + 地区，并在出口 IP 变更时提示
     show_local_ip_info_with_out_ip_hint
 
-    regenerate_links_and_sub "$1"
+    regenerate_links_and_sub "$1" || _gen_rc=$?
 
     echo
     yellow "📌 节点订阅地址："
@@ -8275,6 +8329,7 @@ cip() {
     yellow "聚合节点: cat $SINGBOX_FOLDER_PATH/jh.txt"
     yellow "========================================================="
     showmode
+    return "$_gen_rc"
 
 }
 
@@ -8298,9 +8353,11 @@ alt_family_addr() {
     #   - IPv6 必须是公网地址，返回时加 []
     #   - IPv4 必须公网可入站（CGNAT/私有/Cloudflare 等 CDN 段直接放弃这条），IPv4 绝不加方括号
     if printf '%s' "$_pick" | grep -q ':'; then
+        _is_valid_ipv6_strict "$_pick" || return 0
         _ipv6_is_global "$_pick" || return 0
         printf '[%s]' "$_pick"
     else
+        _is_valid_ipv4_strict "$_pick" || return 0
         _ipv4_is_public "$_pick" || return 0
         printf '%s' "$_pick"
     fi
@@ -8502,7 +8559,7 @@ _regen_links_body() {
     purple "Singbox脚本输出节点配置如下："
     echo
     # Hysteria2 protocol (hy2)
-    if grep -q "hy2-sb" "$SINGBOX_FOLDER_PATH/sb.json"; then
+    if sb_inbound_exists "hy2-sb"; then
         _hdr d "直连协议信息"
         port_hy2=$(cat "$SINGBOX_FOLDER_PATH/port_hy2")
         hy_sni=$(cat "$SINGBOX_FOLDER_PATH/hy_sni")
@@ -8527,7 +8584,7 @@ _regen_links_body() {
     fi
 
     # TUIC protocol (tuic or tupt)
-    if grep -q "tuic-sb" "$SINGBOX_FOLDER_PATH/sb.json"; then
+    if sb_inbound_exists "tuic-sb"; then
         port_tu=$(cat "$SINGBOX_FOLDER_PATH/port_tu")
         tu_sni=$(cat "$SINGBOX_FOLDER_PATH/tu_sni")
         password=$uuid
@@ -8540,7 +8597,7 @@ _regen_links_body() {
         alt_family_emit tuic "$port_tu" "$tu_sni"
     fi
     # VLESS-Reality-Vision protocol (vless-reality-vision)
-    if grep -q "vless-reality-vision-sb" "$SINGBOX_FOLDER_PATH/sb.json"; then
+    if sb_inbound_exists "vless-reality-vision-sb"; then
         port_vlr=$(cat "$SINGBOX_FOLDER_PATH/port_vlr")
         public_key="$(_to_urlsafe_base64 "$(sed -n '2p' "$SINGBOX_FOLDER_PATH/reality.key" | awk '{print $2}')")"
         short_id=$(cat "$SINGBOX_FOLDER_PATH/short_id")
@@ -8559,7 +8616,7 @@ _regen_links_body() {
         print_reality_key "$_cip_arg"
     fi
     # AnyTLS protocol output
-    if grep -q "anytls-sb" "$SINGBOX_FOLDER_PATH/sb.json"; then
+    if sb_inbound_exists "anytls-sb"; then
         port_any=$(cat "$SINGBOX_FOLDER_PATH/port_any")
         any_sni=$(cat "$SINGBOX_FOLDER_PATH/any_sni")
 
@@ -8597,9 +8654,9 @@ _regen_links_body() {
         for _ap in vmess vless trojan; do
             argo_proto_enabled "$_ap" || continue
             case "$_ap" in
-                vmess)  grep -q 'vmess-sb'  "$SINGBOX_FOLDER_PATH/sb.json" || continue ;;
-                vless)  grep -q 'vless-ws-sb' "$SINGBOX_FOLDER_PATH/sb.json" || continue ;;
-                trojan) grep -q 'trojan-ws-sb' "$SINGBOX_FOLDER_PATH/sb.json" || continue ;;
+                vmess)  sb_inbound_exists 'vmess-sb'  || continue ;;
+                vless)  sb_inbound_exists 'vless-ws-sb' || continue ;;
+                trojan) sb_inbound_exists 'trojan-ws-sb' || continue ;;
             esac
             _ah="$(argo_eff_host "$_ap")"
             [ -n "$_ah" ] || continue
@@ -8633,9 +8690,9 @@ _regen_links_body() {
     for _p in vmess vless trojan; do
         ws_cdn_proto_enabled "$_p" || continue
         case "$_p" in
-            vmess)  grep -q 'vmess-ws-cdn-sb'  "$SINGBOX_FOLDER_PATH/sb.json" || continue ;;
-            vless)  grep -q 'vless-ws-cdn-sb' "$SINGBOX_FOLDER_PATH/sb.json" || continue ;;
-            trojan) grep -q 'trojan-ws-cdn-sb' "$SINGBOX_FOLDER_PATH/sb.json" || continue ;;
+            vmess)  sb_inbound_exists 'vmess-ws-cdn-sb'  || continue ;;
+            vless)  sb_inbound_exists 'vless-ws-cdn-sb' || continue ;;
+            trojan) sb_inbound_exists 'trojan-ws-cdn-sb' || continue ;;
         esac
         _ws_h="$(ws_cdn_eff_host "$_p")"
         [ -n "$_ws_h" ] || continue
@@ -8675,7 +8732,7 @@ _regen_links_body() {
     unset _ws_link _ws_h _ws_s _ws_p _ws_cdn_printed
 
     # Socks5 protocol output
-    if grep -q "socks5-sb" "$SINGBOX_FOLDER_PATH/sb.json"; then
+    if sb_inbound_exists "socks5-sb"; then
         port_socks5=$(jq -r '.inbounds[] | select(.tag == "socks5-sb") | .listen_port' "$SINGBOX_FOLDER_PATH/sb.json")
         socks5_username=$(jq -r '.inbounds[] | select(.tag == "socks5-sb") | .users[0].username' "$SINGBOX_FOLDER_PATH/sb.json")
         socks5_password=$(jq -r '.inbounds[] | select(.tag == "socks5-sb") | .users[0].password' "$SINGBOX_FOLDER_PATH/sb.json")
@@ -9727,7 +9784,10 @@ install_step() {
     fi
     green "Singbox脚本安装完成！即将打印节点信息……"
     # 显示节点信息 这里的key是一个定值，为了打印私钥
-    cip "key"
+    if ! cip "key"; then
+        red "❌ 节点信息/订阅生成失败，安装未完整完成（详见上方提示）"
+        return 1
+    fi
     # 安装收尾：部分端口/uuid 在 ins 内部才确定，用最终生效值再刷一次记录
     refresh_install_cmd
 }
@@ -12401,6 +12461,14 @@ edit_argo_menu() {
                     menu_pause
                     continue
                 fi
+                # 临时隧道必须落盘 argoport：看门狗/重启都靠它判断与回源。
+                # 先写端口再删旧凭据/停服务：写入失败时原固定隧道配置完全未动，可安全重试。
+                _aport="$(_eff_argo_pt)"
+                [ -n "$_aport" ] || _aport="$ARGO_DEFAULT_PORT"
+                if ! sb_write_atomic "$SINGBOX_FOLDER_PATH/argoport" "$_aport"; then
+                    red "❌ 写入 argoport 文件失败，临时 Argo 端口未记录（原 Argo 配置未改动）"
+                    menu_pause; continue
+                fi
                 rm -f "$SINGBOX_FOLDER_PATH/tunnel.yml" "$SINGBOX_FOLDER_PATH/tunnel.json" "$SINGBOX_FOLDER_PATH/sbargotoken" "$SINGBOX_FOLDER_PATH/argo_domain"
                 unset ARGO_DOMAIN ARGO_AUTH agn agk
                 # 固定隧道是服务托管的：不停服务的话 Restart=always 会把旧的固定隧道拉回来
@@ -12416,13 +12484,6 @@ edit_argo_menu() {
                     rm -f /etc/init.d/argo
                 fi
                 _sb_kill_bin cloudflared "$SINGBOX_FOLDER_PATH/cloudflared"
-                # 临时隧道必须落盘 argoport：看门狗/重启都靠它判断与回源
-                _aport="$(_eff_argo_pt)"
-                [ -n "$_aport" ] || _aport="$ARGO_DEFAULT_PORT"
-                if ! sb_write_atomic "$SINGBOX_FOLDER_PATH/argoport" "$_aport"; then
-                    red "❌ 写入 argoport 文件失败，临时 Argo 端口未记录"
-                    menu_pause; continue
-                fi
                 start_argo_no_daemon "temp" "" "$_aport"
                 if ! wait_and_check_argo "临时"; then
                     red "❌ 临时 Argo 隧道未能就绪"
@@ -12765,12 +12826,6 @@ _set_ws_cdn_proto() {
             _inbound_added=1
             yellow "  ↳ ${p}-WS-CDN 回源端口(本地, 随机)：${_port}"
         fi
-    else
-        if _ws_cdn_proto_enabled "$p"; then
-            jq --arg t "$tag" 'del(.inbounds[] | select(.tag==$t))' "$SINGBOX_FOLDER_PATH/sb.json" > "$tmpj" || { rm -f "$tmpj"; red "❌ 写入 sb.json 失败"; return 1; }
-            sbj_save "$tmpj" || { rm -f "$tmpj"; red "❌ 写入 sb.json 失败"; return 1; }
-        fi
-        rm -f "$SINGBOX_FOLDER_PATH/$portf"
     fi
 
     # 3) 回源必须经 nginx：开启时先让 nginx 就绪，失败则回滚本次改动；
@@ -12791,6 +12846,11 @@ _set_ws_cdn_proto() {
                 rm -f "$SINGBOX_FOLDER_PATH/$portf" 2> /dev/null || true
             fi
             export ws_cdn="$_old_ws"
+            # 回滚本次配置后，nginx 配置文件里可能已写入新 location：按旧开关重新生成/重载，避免留下指向已删 inbound 的反代
+            if [ -x "$SB_NGINX_BIN" ]; then
+                setup_nginx_subscribe > /dev/null 2>&1 || true
+                nginx_restart > /dev/null 2>&1 || true
+            fi
             red "❌ Nginx 准备失败，CDN 回源未开启（已回滚本次配置改动）"
             return 1
         fi
@@ -12819,6 +12879,7 @@ _set_ws_cdn_proto() {
             rm -f "$SINGBOX_FOLDER_PATH/ws_cdn" 2> /dev/null || { red "❌ 清除 ws_cdn 文件失败"; export ws_cdn="$_old_ws"; return 1; }
         fi
     else
+        # 关闭时先更新 ws_cdn 开关文件：失败则核心配置完全未动，直接返回即可
         if [ -n "$new" ]; then
             if ! sb_write_atomic "$SINGBOX_FOLDER_PATH/ws_cdn" "$new"; then
                 red "❌ 写入 ws_cdn 文件失败"
@@ -12826,11 +12887,33 @@ _set_ws_cdn_proto() {
                 return 1
             fi
         else
-            rm -f "$SINGBOX_FOLDER_PATH/ws_cdn" 2> /dev/null || { red "❌ 清除 ws_cdn 文件失败"; export ws_cdn="$_old_ws"; return 1; }
+            if ! rm -f "$SINGBOX_FOLDER_PATH/ws_cdn" 2> /dev/null; then
+                red "❌ 清除 ws_cdn 文件失败"
+                export ws_cdn="$_old_ws"
+                return 1
+            fi
         fi
-        if [ -x "$SB_NGINX_BIN" ]; then
-            if ! setup_nginx_subscribe > /dev/null 2>&1 || ! nginx_restart; then
-                red "❌ 关闭后 Nginx 配置重载失败，请检查 $SB_NGINX_DIR/logs/error.log"
+        # 再删 inbound / 端口文件：删 inbound 失败时回滚 ws_cdn 文件，避免「列表已关但 inbound 仍在」
+        if _ws_cdn_proto_enabled "$p"; then
+            if ! jq --arg t "$tag" 'del(.inbounds[] | select(.tag==$t))' "$SINGBOX_FOLDER_PATH/sb.json" > "$tmpj" 2> /dev/null \
+                || ! sbj_save "$tmpj"; then
+                rm -f "$tmpj" 2> /dev/null || true
+                if [ -n "$_old_ws" ]; then
+                    sb_write_atomic "$SINGBOX_FOLDER_PATH/ws_cdn" "$_old_ws" > /dev/null 2>&1 || true
+                else
+                    rm -f "$SINGBOX_FOLDER_PATH/ws_cdn" 2> /dev/null || true
+                fi
+                export ws_cdn="$_old_ws"
+                red "❌ 写入 sb.json 失败，CDN 回源未关闭（已回滚 ws_cdn 列表）"
+                return 1
+            fi
+        fi
+        rm -f "$SINGBOX_FOLDER_PATH/$portf" 2> /dev/null || true
+        # 按当前需求重配 nginx：仍需（订阅/Argo/其它 ws_cdn）则重载去掉该 location；
+        # 不再需要则由 ensure_nginx_if_needed 统一停服、清理旧订阅入口并取消托管自启
+        if [ -x "$SB_NGINX_BIN" ] || _sb_nginx_unit_exists; then
+            if ! ensure_nginx_if_needed > /dev/null 2>&1; then
+                red "❌ 关闭后 Nginx 配置更新失败，请检查 $SB_NGINX_DIR/logs/error.log"
                 return 1
             fi
         fi
@@ -12877,7 +12960,9 @@ edit_ws_cdn_proto_menu() {
                 green "  节点链接与订阅已重新生成"
             fi
         else
-            if _set_ws_cdn_proto "$_p" on; then
+            local _set_rc=0
+            _set_ws_cdn_proto "$_p" on || _set_rc=$?
+            if [ "$_set_rc" = "0" ]; then
                 green "✅ 已开启 ${_p} 的 CDN 回源"
                 _h="$(ws_cdn_val "ws_cdn_${_p}_cf_host")"
                 [ -n "$_h" ] || _h="$(ws_cdn_val ws_cdn_cf_host)"
@@ -12897,9 +12982,12 @@ edit_ws_cdn_proto_menu() {
                 fi
                 purple "  回源地址: ${_h}:${_pt} → 本机 nginx:${_npt}"
                 yellow "  ⚠️ 记得在 Cloudflare 给 ${_h} 配置回源规则指向本机 ${_npt} 端口（或用同一 A 记录 + 回源端口）"
-                if ! refresh_sb_and_sub; then
-                    red "❌ CDN 回源已开启，但节点/订阅刷新或服务重启失败，请检查上方提示/日志"
-                fi
+            fi
+            # 即使 _set 在核心配置生效后的收尾步骤（如刷新防火墙）失败，也要按最新配置刷新节点/订阅，避免残留旧链接
+            if ! refresh_sb_and_sub; then
+                red "❌ CDN 回源配置已更新，但节点/订阅刷新或服务重启失败，请检查上方提示/日志"
+            elif [ "$_set_rc" = "0" ]; then
+                green "  节点链接与订阅已重新生成"
             fi
         fi
         menu_pause
@@ -13076,12 +13164,18 @@ edit_socks5_whitelist_menu() {
 #       仍无结果时用 DoH（curl+jq 必装）兜底，覆盖 AAAA-only 且本地工具解析不到的 IPv6 场景。
 # 防卡顿：整体由 resolve_domain_ips 外包 timeout；dig 限 +time=2 +tries=1，DoH 限 -m3。
 _resolve_domain_ips_impl() {
-    local d="$1" f="${TMPDIR:-/tmp}/.sb_resolve.$$"
+    local d="$1" f=""
     [ -n "$d" ] || return 1
+    # 不能使用 /tmp/.sb_resolve.$$ 这类可预测文件名：root 进程会跟随本地用户预置的同名符号链接，
+    # 把任意文件截断/覆盖（`> "$f"`）。优先 mktemp 私有临时文件，失败再退到 root 安装目录。
+    f="$(mktemp "${TMPDIR:-/tmp}/.sb_resolve.XXXXXX" 2>/dev/null)" || f=""
+    if [ -z "$f" ]; then
+        f="$(mktemp "$SINGBOX_FOLDER_PATH/.sb_resolve.XXXXXX" 2>/dev/null)" || f=""
+    fi
+    [ -n "$f" ] || return 1
     # 陷阱里立刻展开路径：函数返回后局部变量 f 已失效，单引号 trap 会变成 rm -f ""
     trap "rm -f $(printf '%q' "$f")" EXIT HUP INT TERM
-    rm -f "$f" 2>/dev/null || true
-    : > "$f"
+    : > "$f" 2> /dev/null || { rm -f "$f" 2> /dev/null; return 1; }
     # 1) getent：glibc(Debian/Ubuntu) 有 ahosts/ahostsv6；busybox(Alpine) 只有 hosts
     if command -v getent >/dev/null 2>&1; then
         getent ahosts   "$d" 2>/dev/null | awk '{print $1}' >> "$f"
@@ -13404,7 +13498,7 @@ edit_identity_menu() {
         yellow "       当前: $(cat "$SINGBOX_FOLDER_PATH/uuid" 2>/dev/null)"
         green "  2) 修改节点名称前缀"
         yellow "       当前: $(cat "$SINGBOX_FOLDER_PATH/name" 2>/dev/null | tr -d '\r\n')"
-        if grep -q "socks5-sb" "$SINGBOX_FOLDER_PATH/sb.json" 2>/dev/null; then
+        if sb_inbound_exists "socks5-sb"; then
             green "  3) 修改 Socks5 用户名"
             yellow "       当前: $(jq -r '.inbounds[]? | select(.tag=="socks5-sb") | .users[0].username // empty' "$SINGBOX_FOLDER_PATH/sb.json" 2>/dev/null)"
             green "  4) 修改 Socks5 密码"
@@ -13567,7 +13661,7 @@ edit_identity_menu() {
                 menu_pause
                 ;;
             3)
-                if ! grep -q "socks5-sb" "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null; then
+                if ! sb_inbound_exists "socks5-sb"; then
                     yellow "当前未安装 Socks5，无法修改"; menu_pause; continue
                 fi
                 reading "  请输入新的 Socks5 用户名 (回车=取消): " _val
@@ -13603,7 +13697,7 @@ edit_identity_menu() {
                 menu_pause
                 ;;
             4)
-                if ! grep -q "socks5-sb" "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null; then
+                if ! sb_inbound_exists "socks5-sb"; then
                     yellow "当前未安装 Socks5，无法修改"; menu_pause; continue
                 fi
                 reading_secret "  请输入新的 Socks5 密码 (回车=取消): " _val
@@ -13719,7 +13813,7 @@ _detect_server_ip() {
     _v6="$(printf '%s' "$_res" | cut -d'|' -f2 | tr -d ' \r\n')"
     case "$_pref" in
         4)
-            is_valid_ip_simple "$_v4" || return 1
+            _is_valid_ipv4_strict "$_v4" || return 1
             _vendor="$(_ip_cdn_vendor "$_v4")" || _vendor=""
             if [ -n "$_vendor" ]; then
                 yellow "  ⚠️ 出口 IPv4 ${_v4} 属于 ${_vendor}（CDN 厂商），用它当节点地址客户端会连到 CDN 边缘节点" >&2
@@ -13728,14 +13822,14 @@ _detect_server_ip() {
             return 0
             ;;
         6)
-            is_valid_ip_simple "$_v6" && { printf '%s' "$_v6"; return 0; }
+            _is_valid_ipv6_strict "$_v6" && { printf '%s' "$_v6"; return 0; }
             return 1
             ;;
         *)
-            if is_valid_ip_simple "$_v4"; then
+            if _is_valid_ipv4_strict "$_v4"; then
                 # v4 是 CDN 的地址 → 说明 v4 出口被代理了，优先改用 v6
                 _vendor="$(_ip_cdn_vendor "$_v4")" || _vendor=""
-                if [ -n "$_vendor" ] && is_valid_ip_simple "$_v6"; then
+                if [ -n "$_vendor" ] && _is_valid_ipv6_strict "$_v6"; then
                     yellow "  ⚠️ 出口 IPv4 ${_v4} 属于 ${_vendor}（CDN 厂商），已改用 IPv6 ${_v6}" >&2
                     printf '%s' "$_v6"
                     return 0
@@ -13744,7 +13838,7 @@ _detect_server_ip() {
                 printf '%s' "$_v4"
                 return 0
             fi
-            is_valid_ip_simple "$_v6" && { printf '%s' "$_v6"; return 0; }
+            _is_valid_ipv6_strict "$_v6" && { printf '%s' "$_v6"; return 0; }
             return 1
             ;;
     esac
@@ -13864,7 +13958,7 @@ node_config_menu() {
         green "  4) Argo 隧道修改"
         green "  5) 切换 Argo 使用协议 (Vmess-WS-TLS / Trojan-WS-TLS / Vless-WS-TLS)"
         green "  6) 直连对外域名 (掩盖IP)"
-        if grep -q "socks5-sb" "$SINGBOX_FOLDER_PATH/sb.json" 2>/dev/null; then
+        if sb_inbound_exists "socks5-sb"; then
             local _wl_status="未开启"
             local _wl_menu_flag=""
             [ -s "$SINGBOX_FOLDER_PATH/socks5_wl_flag" ] && _wl_menu_flag=$(cat "$SINGBOX_FOLDER_PATH/socks5_wl_flag" | tr -d '\r\n')
