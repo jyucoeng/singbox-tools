@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================== 作者和版本信息 ==================
-VERSION="3.2.93(2026-12-21)"
+VERSION="3.2.94(2026-12-21)"
 AUTHOR="littleDoraemon"
 # ================== 作者和版本信息 结束 ==============
 
@@ -2359,7 +2359,9 @@ esac
 GEO_V4_FILE="$SINGBOX_FOLDER_PATH/.geo4"
 GEO_V6_FILE="$SINGBOX_FOLDER_PATH/.geo6"
 GEO_OUT_FILE="$SINGBOX_FOLDER_PATH/.geo_out"
-GEO_STARTED="$SINGBOX_FOLDER_PATH/.geo_started"
+# 进程内标记：每次脚本运行只启动一轮后台预取（旧版用落盘文件 .geo_started，
+# 文件永久存在导致后续每次运行都不再预取，却仍让 geo_get_ip 空等 2 秒）
+GEO_PREFETCH_STARTED=0
 
 # 按 IP 类型返回对应缓存文件
 geo_file_of() {
@@ -2386,8 +2388,8 @@ geo_set_out() {
 }
 
 geo_prefetch() {
-    [ -e "$GEO_STARTED" ] && return 0
-    touch "$GEO_STARTED"
+    [ "${GEO_PREFETCH_STARTED:-0}" = "1" ] && return 0
+    GEO_PREFETCH_STARTED=1
     {
         local _ip _r
         _ip="$(curl -s4 -m3 --connect-timeout 3 -k "$v46url" 2>/dev/null | tr -d '\r\n')"
@@ -2421,7 +2423,7 @@ geo_get_ip() {
     [ -z "$_ip" ] && return 1
     _f="$(geo_file_of "$_ip")"
     _region="$(awk -F= -v ip="$_ip" '$1==ip{print $2}' "$_f" 2>/dev/null | tail -n1)"
-    if [ -z "$_region" ] && [ -e "$GEO_STARTED" ]; then
+    if [ -z "$_region" ] && [ "${GEO_PREFETCH_STARTED:-0}" = "1" ]; then
         while [ "$_t" -lt 20 ]; do
             _region="$(awk -F= -v ip="$_ip" '$1==ip{print $2}' "$_f" 2>/dev/null | tail -n1)"
             [ -n "$_region" ] && break
@@ -2505,7 +2507,7 @@ submerge_install_summary() {
     fi
     # 安装参数阶段 name 文件还没落盘，优先用本次传入的节点名前缀，显示与最终一致
     _mach_disp="${SUBMERGE_MACHINE:-}"
-    if [ -z "${REPORT_MACHINE:-}" ] && [ -n "${name:-}" ]; then
+    if [ -z "${REPORT_MACHINE:-}" ] && [ -z "$(_sb_submerge_conf_get SUBMERGE_MACHINE | tr -d '[:space:]')" ] && [ -n "${name:-}" ]; then
         _mach_disp="$name"
     fi
     green "  上报机器名: ${_mach_disp:-未设置}"
@@ -3278,12 +3280,6 @@ ws_cdn_val() {
      case "$k" in
          argo_cf_host) _legacy=cdn_host ;;
          argo_cf_pt)   _legacy=cdn_pt ;;
-         argo_vmess_cf_host) _legacy=cdn_host ;;
-         argo_vmess_cf_pt)   _legacy=cdn_pt ;;
-         argo_vless_cf_host) _legacy=cdn_host ;;
-         argo_vless_cf_pt)   _legacy=cdn_pt ;;
-         argo_trojan_cf_host) _legacy=cdn_host ;;
-         argo_trojan_cf_pt)   _legacy=cdn_pt ;;
          ws_cdn_cf_host) _legacy=ws_cdn_host ;;
          ws_cdn_cf_pt)   _legacy=ws_cdn_pt ;;
          ws_cdn_vmess_cf_host) _legacy=vmess_cdn_host ;;
@@ -5211,7 +5207,7 @@ start_nginx_service() {
         # 本脚本绝不操作外部 nginx，只能提示用户释放端口或改用其他端口
         {
             local _eaddr
-            _eaddr="$(grep -oE 'bind\(\) to [^ ]+ failed \(98: Address in use\)' "$SB_NGINX_DIR/logs/error.log" 2> /dev/null | head -n1)"
+            _eaddr="$(grep -oE 'bind\(\) to [^ ]+ failed \(98: Address (already )?in use\)' "$SB_NGINX_DIR/logs/error.log" 2> /dev/null | head -n1)"
             if [ -n "$_eaddr" ]; then
                 local _eport
                 _eport="$(printf '%s' "$_eaddr" | sed -n 's/.*:\([0-9][0-9]*\) failed.*/\1/p')"
@@ -6641,6 +6637,20 @@ ins() {
             argo_tunnel_type="固定"
             debug_log "【调试】判定为固定 Argo 隧道（ARGO_DOMAIN + ARGO_AUTH 都存在）"
 
+            # 切换固定隧道前结束仍在跑的临时隧道，避免与固定服务双进程并存
+            local _old_argo_pid=""
+            _old_argo_pid="$(_argo_pid)"
+            if [ -n "$_old_argo_pid" ]; then
+                kill "$_old_argo_pid" 2> /dev/null || true
+            fi
+            rm -f "$LOGS_DIR/argo.pid" 2> /dev/null || true
+            # 另一种固定模式的残留凭据清理掉，避免后续模式判断/菜单状态被旧文件干扰
+            if [ "$ARGO_MODE" = "json" ]; then
+                rm -f "$SINGBOX_FOLDER_PATH/sbargotoken" 2> /dev/null || true
+            else
+                rm -f "$SINGBOX_FOLDER_PATH/tunnel.yml" "$SINGBOX_FOLDER_PATH/tunnel.json" 2> /dev/null || true
+            fi
+
             if [ "${DEBUG_FLAG:-0}" = "1" ]; then
                 _systemctl_path="$(command -v systemctl 2> /dev/null || true)"
 
@@ -6661,8 +6671,9 @@ ins() {
                 debug_log "【调试】启动方式：openrc 服务（install_argo_service_openrc），模式=${ARGO_MODE}"
                 install_argo_service_openrc "$ARGO_MODE" "$ARGO_AUTH" || return 1
             else
-                # 无 systemd / openrc，直接后台启动
+                # 无 systemd / openrc，直接后台启动：先收掉旧的 cloudflared 进程再拉新配置
                 debug_log "【调试】启动方式：无 systemd/openrc，直接后台启动（start_argo_no_daemon，模式=${ARGO_MODE}）"
+                _sb_kill_bin cloudflared "$SINGBOX_FOLDER_PATH/cloudflared"
                 start_argo_no_daemon "$ARGO_MODE" "$ARGO_AUTH" "$argoport"
             fi
 
@@ -6672,8 +6683,23 @@ ins() {
             # token 模式下才会有 sbargotoken
             [ "$ARGO_MODE" = "token" ] && { printf '%s\n' "$ARGO_AUTH" > "$SINGBOX_FOLDER_PATH/sbargotoken"; chmod 600 "$SINGBOX_FOLDER_PATH/sbargotoken" 2>/dev/null || true; }
         else
-            # 临时 Argo（trycloudflare）：清掉上一轮固定隧道残留域名，避免本轮失败时节点仍指向旧域名
-            rm -f "$SINGBOX_FOLDER_PATH/argo_domain" 2> /dev/null || true
+            # 临时 Argo（trycloudflare）：清掉上一轮固定隧道残留，避免旧固定服务继续运行/开机自启，
+            # 也避免残留 tunnel.yml/sbargotoken 让看门狗误判为固定隧道而不跟随临时域名
+            if [ -f /etc/systemd/system/argo.service ] && command -v systemctl > /dev/null 2>&1; then
+                systemctl disable --now argo > /dev/null 2>&1 || true
+                rm -f /etc/systemd/system/argo.service 2> /dev/null || true
+                systemctl daemon-reload > /dev/null 2>&1 || true
+            fi
+            if [ -f /etc/init.d/argo ] && command -v rc-service > /dev/null 2>&1; then
+                rc-service argo stop > /dev/null 2>&1 || true
+                rc-update del argo default > /dev/null 2>&1 || true
+                rm -f /etc/init.d/argo 2> /dev/null || true
+            fi
+            rm -f "$SINGBOX_FOLDER_PATH/tunnel.yml" "$SINGBOX_FOLDER_PATH/tunnel.json" \
+                "$SINGBOX_FOLDER_PATH/sbargotoken" "$SINGBOX_FOLDER_PATH/argo_domain" 2> /dev/null || true
+            unset ARGO_DOMAIN ARGO_AUTH agn agk
+            _sb_kill_bin cloudflared "$SINGBOX_FOLDER_PATH/cloudflared"
+            rm -f "$LOGS_DIR/argo.pid" 2> /dev/null || true
             argo_tunnel_type="临时"
             debug_log "【调试】判定为临时 Argo 隧道（未提供 ARGO_DOMAIN/ARGO_AUTH，走 trycloudflare）"
             debug_log "【调试】启动方式：临时隧道，直接后台启动（start_argo_no_daemon temp），模式=${ARGO_MODE}"
@@ -6887,7 +6913,7 @@ update_subscription_file() {
 # Argo 隧道实际可用性：cloudflared 已存在（PATH 或自定义目录 ${SINGBOX_FOLDER_PATH}）且 进程在运行
 # （否则 AGN 域名只是"配置了 Argo"，隧道没连上，走它做订阅会 530）
 argo_tunnel_alive() {
-    local _bin="" _bin_real="" _pid _exe
+    local _bin="" _bin_real="" _pid _exe _cmd _mode="" _aport=""
     if [ -x "$SINGBOX_FOLDER_PATH/cloudflared" ]; then
         _bin="$SINGBOX_FOLDER_PATH/cloudflared"
     elif command -v cloudflared > /dev/null 2>&1; then
@@ -6896,13 +6922,44 @@ argo_tunnel_alive() {
         return 1
     fi
     [ -n "$_bin" ] || return 1
+    # 必须与当前配置的隧道模式一致（固定 JSON / 固定 Token / 临时 URL），
+    # 不能只看「有 cloudflared 进程」：旧模式的残留进程或别的 tunnel 都不能算当前隧道存活
+    if [ -f "$SINGBOX_FOLDER_PATH/tunnel.yml" ]; then
+        _mode="json"
+    elif [ -f "$SINGBOX_FOLDER_PATH/sbargotoken" ]; then
+        _mode="token"
+    elif [ -s "$SINGBOX_FOLDER_PATH/argoport" ]; then
+        _mode="temp"
+    else
+        return 1
+    fi
     _bin_real="$(readlink -f "$_bin" 2> /dev/null)" || _bin_real=""
     [ -n "$_bin_real" ] || _bin_real="$_bin"
     if [ -d /proc ]; then
         for _pid in /proc/[0-9]*; do
             _exe="$(readlink "$_pid/exe" 2> /dev/null)" || continue
             case "$_exe" in
-                "$_bin" | "$_bin (deleted)" | "$_bin_real" | "$_bin_real (deleted)") return 0 ;;
+                "$_bin" | "$_bin (deleted)" | "$_bin_real" | "$_bin_real (deleted)") ;;
+                *) continue ;;
+            esac
+            _cmd="$(tr '\0' ' ' < "$_pid/cmdline" 2> /dev/null)"
+            case "$_mode" in
+                json)
+                    case "$_cmd" in
+                        *tunnel*--config*"$SINGBOX_FOLDER_PATH/tunnel.yml"*) return 0 ;;
+                    esac
+                    ;;
+                token)
+                    case "$_cmd" in
+                        *tunnel*--token*) return 0 ;;
+                    esac
+                    ;;
+                temp)
+                    _aport="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/argoport" 2> /dev/null)"
+                    case "$_cmd" in
+                        *tunnel*--url*"localhost:${_aport}"*) return 0 ;;
+                    esac
+                    ;;
             esac
         done
         return 1
@@ -7568,7 +7625,7 @@ _regen_links_body() {
             echo
             _ws_cdn_printed=true
         fi
-        yellow "🎯【 ${_p}-WS-CDN 回源 】(经 CDN 回源到服务器 nginx_pt=${nginx_pt:-8080})"
+        yellow "🎯【 ${_p}-WS-CDN 回源 】(经 CDN 回源到服务器 nginx_pt=$(_eff_nginx_pt))"
         green "$_ws_link"
         append_jh "$_ws_link"
         echo
@@ -8516,18 +8573,37 @@ check_port_conflicts_or_exit() {
     # ✅ 在函数内部计算"有效端口"（不修改全局变量）
     #  ❗ argo_pt 默认 8001；nginx_pt 默认 8080
     #  ❗ :- 不会发生"把 argo_pt 默认值写进去"的副作用；只有 := 才会。
-    local argo_eff="${argo_pt:-8001}"
-    local nginx_eff="${nginx_pt:-8080}"
+    local argo_eff nginx_eff
     local need_nginx=false
     local subscribe_val
     if [ "$_authoritative" = "authoritative" ]; then
         # 覆盖安装/菜单安装：旧落盘配置马上会被清掉，本次计算只能信当前传入/菜单值
+        argo_eff="${argo_pt:-8001}"
+        nginx_eff="${nginx_pt:-8080}"
         subscribe_val="${subscribe:-false}"
         if is_true "$subscribe_val" || [ -n "${argo:-}" ] || [ -n "${ws_cdn:-}" ]; then
             need_nginx=true
         fi
     else
-        # 维护/普通安装：按当前生效配置判断
+        # 普通安装：按本次安装后真正会生效的端口判断（落盘的 nginx_port / argoport；
+        # 显式传入的 nginx_pt 会被 write2SingboxFolders 覆盖落盘，含显式传 8080 的情况）
+        argo_eff="$(_eff_argo_pt)"
+        case "$argo_eff" in
+            '' | *[!0-9]*) argo_eff="${argo_pt:-$ARGO_DEFAULT_PORT}" ;;
+            *)
+                # 非法 argoport 文件会在 installsb 清理后回落到默认/环境值
+                if [ "$argo_eff" -lt 1 ] || [ "$argo_eff" -gt 65535 ]; then
+                    argo_eff="${argo_pt:-$ARGO_DEFAULT_PORT}"
+                fi
+                ;;
+        esac
+        if [ -n "${_SB_ENV_NGINX_PT:-}" ]; then
+            nginx_eff="$nginx_pt"
+        elif [ -s "$SINGBOX_FOLDER_PATH/nginx_port" ]; then
+            nginx_eff="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/nginx_port" 2> /dev/null)"
+        else
+            nginx_eff="${nginx_pt:-$NGINX_DEFAULT_PORT}"
+        fi
         subscribe_val="$(get_subscribe_flag)"
         if is_true "$subscribe_val" || need_argo || [ -n "$(ws_cdn_val ws_cdn)" ]; then
             need_nginx=true
@@ -8558,6 +8634,8 @@ check_port_conflicts_or_exit() {
     for k in $vars; do
         if [[ "$k" == "nginx_pt" ]]; then
             v="$nginx_eff" # 用有效默认值参与检查，但不改 nginx_pt 本身
+        elif [[ "$k" == "argo_pt" ]]; then
+            v="$argo_eff" # 同上：普通安装使用落盘 argoport 的生效值
         elif [[ "$k" == "socks5pt" ]]; then
             v="$port_socks5" # socks5pt= 且 PORT=xxx 时，用实际端口参与检查
         else
@@ -9592,8 +9670,18 @@ menu_collect_install() {
         reading "  VLESS 伪装域名 (默认=www.nazhumi.com): " _ans
         [ -n "$_ans" ] && export vl_sni="$_ans"
         green "  ↳ VLESS 伪装域名: ${vl_sni:-www.nazhumi.com}"
-        reading "  VLESS 伪装端口 (默认=443): " _ans
-        [ -n "$_ans" ] && export vl_sni_pt="$_ans"
+        while true; do
+            reading "  VLESS 伪装端口 (默认=443): " _ans
+            if [ -z "$_ans" ]; then
+                export vl_sni_pt="443"
+                break
+            fi
+            if is_valid_port "$_ans"; then
+                export vl_sni_pt="$_ans"
+                break
+            fi
+            red "  ❌ 端口无效 (1-65535)，请重新输入（回车=443）"
+        done
         green "  ↳ VLESS 伪装端口: ${vl_sni_pt:-443}"
         reading "  TUIC 伪装域名 (默认=www.nazhumi.com): " _ans
         [ -n "$_ans" ] && export tu_sni="$_ans"
@@ -9824,12 +9912,7 @@ menu_collect_install() {
     if [ "$_ans" = "y" ] || [ "$_ans" = "Y" ]; then
         export subscribe=true
         green "  ↳ 订阅: 开启"
-        reading "订阅服务端口 Nginx (回车默认=8080): " _ans
-        if [ -n "$_ans" ]; then
-            export nginx_pt="$_ans"
-        else
-            export nginx_pt=8080
-        fi
+        export nginx_pt="$(menu_ask_port "订阅 (Nginx)" "$NGINX_DEFAULT_PORT")"
         _SB_ENV_NGINX_PT=1
         green "  ↳ 订阅端口: ${nginx_pt}"
         # 订阅地址域名：由脚本按预定规则自动计算（固定 Argo → WS-CDN 回源域名 → 临时 Argo → http://IP）；
@@ -10694,6 +10777,11 @@ edit_argo_menu() {
         case "$_sel" in
             0) return ;;
             1)
+                if [ -z "$_vlvm" ]; then
+                    red "❌ 当前未启用任何 Argo 协议，请先在 [4][5] 选择协议，再配置隧道"
+                    menu_pause
+                    continue
+                fi
                 reading "请输入 Argo 域名: " _d
                 [ -z "$_d" ] && { red "❌ 域名不能为空"; menu_pause; continue; }
                 if ! is_valid_domain "$_d"; then
@@ -10776,6 +10864,11 @@ edit_argo_menu() {
                 menu_pause
                 ;;
             2)
+                if [ -z "$_vlvm" ]; then
+                    red "❌ 当前未启用任何 Argo 协议，请先在 [4][5] 选择协议，再配置隧道"
+                    menu_pause
+                    continue
+                fi
                 rm -f "$SINGBOX_FOLDER_PATH/tunnel.yml" "$SINGBOX_FOLDER_PATH/tunnel.json" "$SINGBOX_FOLDER_PATH/sbargotoken" "$SINGBOX_FOLDER_PATH/argo_domain"
                 unset ARGO_DOMAIN ARGO_AUTH agn agk
                 # 固定隧道是服务托管的：不停服务的话 Restart=always 会把旧的固定隧道拉回来
@@ -10881,6 +10974,9 @@ edit_argo_protocol_menu() {
                 else
                     _set_argo_proto vmess on
                     green "✅ 已加入 Argo：Vmess-WS-TLS"
+                    if [ ! -f "$SINGBOX_FOLDER_PATH/tunnel.yml" ] && [ ! -f "$SINGBOX_FOLDER_PATH/sbargotoken" ] && [ ! -s "$SINGBOX_FOLDER_PATH/argoport" ]; then
+                        yellow "⚠️ 尚未配置 Argo 隧道，请到 [4][4] 选择固定/临时隧道并填写凭据"
+                    fi
                 fi
                 refresh_sb_and_sub
                 menu_pause
@@ -10895,6 +10991,9 @@ edit_argo_protocol_menu() {
                 else
                     _set_argo_proto trojan on
                     green "✅ 已加入 Argo：Trojan-WS-TLS"
+                    if [ ! -f "$SINGBOX_FOLDER_PATH/tunnel.yml" ] && [ ! -f "$SINGBOX_FOLDER_PATH/sbargotoken" ] && [ ! -s "$SINGBOX_FOLDER_PATH/argoport" ]; then
+                        yellow "⚠️ 尚未配置 Argo 隧道，请到 [4][4] 选择固定/临时隧道并填写凭据"
+                    fi
                 fi
                 refresh_sb_and_sub
                 menu_pause
@@ -10909,6 +11008,9 @@ edit_argo_protocol_menu() {
                 else
                     _set_argo_proto vless on
                     green "✅ 已加入 Argo：Vless-WS-TLS"
+                    if [ ! -f "$SINGBOX_FOLDER_PATH/tunnel.yml" ] && [ ! -f "$SINGBOX_FOLDER_PATH/sbargotoken" ] && [ ! -s "$SINGBOX_FOLDER_PATH/argoport" ]; then
+                        yellow "⚠️ 尚未配置 Argo 隧道，请到 [4][4] 选择固定/临时隧道并填写凭据"
+                    fi
                 fi
                 refresh_sb_and_sub
                 menu_pause
@@ -10983,6 +11085,7 @@ _ws_cdn_proto_enabled() {
 # 所以开启要补 inbound/端口文件，关闭要删掉它们，再按端口文件重生成 nginx 配置。
 _set_ws_cdn_proto() {
     local p="$1" act="$2" new="" tag="" portf="" _uuid="" _port="" tmpj="" kept="" _sp="" _on=0
+    local _old_ws="" _had_portf=0 _old_port="" _inbound_added=0
     case "$p" in
         vmess)  tag="vmess-ws-cdn-sb";  portf="port_vmess_ws_cdn" ;;
         vless)  tag="vless-ws-cdn-sb";  portf="port_vless_ws_cdn" ;;
@@ -11006,18 +11109,24 @@ _set_ws_cdn_proto() {
     fi
     new="$(printf '%s' "$new" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | sed '/^$/d' | sort -u | paste -sd, -)"
     new="${new#,}"
-    if [ -n "$new" ]; then
-        printf '%s' "$new" > "$SINGBOX_FOLDER_PATH/ws_cdn"
-    else
-        rm -f "$SINGBOX_FOLDER_PATH/ws_cdn"
+    _old_ws="$(ws_cdn_val ws_cdn 2> /dev/null)"
+    if [ -s "$SINGBOX_FOLDER_PATH/$portf" ]; then
+        _had_portf=1
+        _old_port="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/$portf" 2> /dev/null)"
     fi
-    export ws_cdn="$new"
 
     # 2) 增删 CDN inbound（幂等：已存在就不再追加，避免 sing-box 因重复 tag 起不来）
     tmpj="$SINGBOX_FOLDER_PATH/.sb.tmp"
     if [ "$act" = "on" ]; then
         if _ws_cdn_proto_enabled "$p"; then
             _on=1
+        fi
+        if [ "$_on" = "1" ] && [ "$_had_portf" = "0" ]; then
+            # inbound 已在但端口文件丢失：从 sb.json 回填，保证 nginx 能生成对应 location
+            _port="$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag==$t) | .listen_port // empty' "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null | head -n1)"
+            if [ -n "$_port" ]; then
+                printf '%s\n' "$_port" > "$SINGBOX_FOLDER_PATH/$portf"
+            fi
         fi
         if [ "$_on" -eq 0 ]; then
             _port="$(cat "$SINGBOX_FOLDER_PATH/$portf" 2> /dev/null | tr -d '\r\n')"
@@ -11040,7 +11149,17 @@ _set_ws_cdn_proto() {
                           listen_port:($port|tonumber), users:[{password:$uuid}],
                           transport:{type:"ws", path:"/\($uuid)-tr-cdn"}}]' "$SINGBOX_FOLDER_PATH/sb.json" > "$tmpj" ;;
             esac
-            sbj_save "$tmpj" || { rm -f "$tmpj"; red "❌ 写入 sb.json 失败"; return 1; }
+            if ! sbj_save "$tmpj"; then
+                rm -f "$tmpj" 2> /dev/null
+                if [ "$_had_portf" = "1" ]; then
+                    printf '%s\n' "$_old_port" > "$SINGBOX_FOLDER_PATH/$portf" 2> /dev/null || true
+                else
+                    rm -f "$SINGBOX_FOLDER_PATH/$portf" 2> /dev/null || true
+                fi
+                red "❌ 写入 sb.json 失败"
+                return 1
+            fi
+            _inbound_added=1
             yellow "  ↳ ${p}-WS-CDN 回源端口(本地, 随机)：${_port}"
         fi
     else
@@ -11051,12 +11170,44 @@ _set_ws_cdn_proto() {
         rm -f "$SINGBOX_FOLDER_PATH/$portf"
     fi
 
-    # 3) 回源必须经 nginx：开启时确保已安装，再按最新端口文件重生成配置
+    # 3) 回源必须经 nginx：开启时先让 nginx 就绪，失败则回滚本次改动；
+    #    关闭时同步移除 nginx location 并重载，失败要明确报错而不是静默成功
+    export ws_cdn="$new"
     if [ "$act" = "on" ]; then
-        ensure_nginx_if_needed > /dev/null 2>&1 || { red "❌ Nginx 准备失败，CDN 回源不可用"; return 1; }
-    fi
-    if [ -x "$SB_NGINX_BIN" ]; then
-        setup_nginx_subscribe > /dev/null 2>&1 && nginx_restart
+        if ! ensure_nginx_if_needed > /dev/null 2>&1; then
+            if [ "$_inbound_added" = "1" ]; then
+                if jq --arg t "$tag" 'del(.inbounds[] | select(.tag==$t))' "$SINGBOX_FOLDER_PATH/sb.json" > "$tmpj" 2> /dev/null \
+                    && sbj_save "$tmpj" > /dev/null 2>&1; then
+                    _inbound_added=0
+                fi
+                rm -f "$tmpj" 2> /dev/null || true
+            fi
+            if [ "$_had_portf" = "1" ]; then
+                printf '%s\n' "$_old_port" > "$SINGBOX_FOLDER_PATH/$portf" 2> /dev/null || true
+            else
+                rm -f "$SINGBOX_FOLDER_PATH/$portf" 2> /dev/null || true
+            fi
+            export ws_cdn="$_old_ws"
+            red "❌ Nginx 准备失败，CDN 回源未开启（已回滚本次配置改动）"
+            return 1
+        fi
+        if [ -n "$new" ]; then
+            printf '%s' "$new" > "$SINGBOX_FOLDER_PATH/ws_cdn"
+        else
+            rm -f "$SINGBOX_FOLDER_PATH/ws_cdn"
+        fi
+    else
+        if [ -n "$new" ]; then
+            printf '%s' "$new" > "$SINGBOX_FOLDER_PATH/ws_cdn"
+        else
+            rm -f "$SINGBOX_FOLDER_PATH/ws_cdn"
+        fi
+        if [ -x "$SB_NGINX_BIN" ]; then
+            if ! setup_nginx_subscribe > /dev/null 2>&1 || ! nginx_restart; then
+                red "❌ 关闭后 Nginx 配置重载失败，请检查 $SB_NGINX_DIR/logs/error.log"
+                return 1
+            fi
+        fi
     fi
     refresh_firewall_rules
     return 0
@@ -11089,8 +11240,9 @@ edit_ws_cdn_proto_menu() {
         if _ws_cdn_proto_enabled "$_p"; then
             if _set_ws_cdn_proto "$_p" off; then
                 green "✅ 已关闭 ${_p} 的 CDN 回源（对应节点已失效，订阅已重新生成）"
-                refresh_sb_and_sub
             fi
+            # 即使 nginx 重载失败也已改掉核心配置，仍按最新配置刷新节点/订阅
+            refresh_sb_and_sub
         else
             if _set_ws_cdn_proto "$_p" on; then
                 green "✅ 已开启 ${_p} 的 CDN 回源"
@@ -11138,7 +11290,7 @@ edit_socks5_whitelist_menu() {
         [ -s "$SINGBOX_FOLDER_PATH/socks5_wl_flag" ] && _wl_flag=$(cat "$SINGBOX_FOLDER_PATH/socks5_wl_flag" | tr -d '\r\n')
         [ -s "$SINGBOX_FOLDER_PATH/socks5_ips" ] && _wl_ips=$(cat "$SINGBOX_FOLDER_PATH/socks5_ips" | tr -d '\r\n')
 
-        if [ "$_wl_flag" = "true" ]; then
+        if is_true "$_wl_flag"; then
             green "  当前状态：✅ 已开启"
             if [ -n "$_wl_ips" ]; then
                 green "  白名单IP：${_wl_ips}"
@@ -12378,17 +12530,21 @@ rt_manage() {
 
 # 查看各协议对应的代理出口（无代理 = 原IP出站）
 rt_proxy_map() {
-    local sbj="$SINGBOX_FOLDER_PATH/sb.json" _p _out _cnt=0
+    local sbj="$SINGBOX_FOLDER_PATH/sb.json" _p _out _cnt=0 _final="direct"
     local _order=(vmess-sb vless-ws-sb trojan-ws-sb vmess-ws-cdn-sb vless-ws-cdn-sb trojan-ws-cdn-sb vless-reality-vision-sb hy2-sb tuic-sb anytls-sb)
     clear
     green "========= [5][6] 分流管理 → 各协议对应的代理出口 ========="
     echo ""
+    _final=$(jq -r '.route.final // "direct"' "$sbj" 2>/dev/null)
+    [ -n "$_final" ] || _final="direct"
     for _p in "${_order[@]}"; do
         if ! jq -e --arg t "$_p" '.inbounds[]? | select(.tag == $t)' "$sbj" >/dev/null 2>&1; then
             continue
         fi
         _out=$(jq -r --arg p "$_p" '[.route.rules[]? | select(.inbound != null) | select(.inbound | index($p)) | .outbound // empty] | .[0] // empty' "$sbj" 2>/dev/null)
-        if [ -n "$_out" ]; then
+        # 没有显式 inbound 规则时回落到 route.final（全局代理开启时 final 不是 direct）
+        [ -n "$_out" ] || _out="$_final"
+        if [ -n "$_out" ] && [ "$_out" != "direct" ]; then
             green "  ${_p} -----> ${_out}"
         else
             yellow "  ${_p} -----> 原ip出站"
@@ -12485,19 +12641,36 @@ edit_protocol_proxy() {
     [ -z "$_choice" ] && { yellow "已取消，未做任何修改。"; menu_pause; return; }
 
     if [ "$_choice" = "0" ]; then
-        # 直连：只把该协议从 inbound 数组里摘掉，不能删整条规则
-        #（一条规则常挂多个协议，删整条会把同规则的其它协议一起改成直连）
-        if jq --arg p "$_tag" '
+        local _final=""
+        _final=$(jq -r '.route.final // "direct"' "$sbj" 2>/dev/null)
+        [ -n "$_final" ] || _final="direct"
+        # 直连：先把该协议从所有规则的 inbound 数组里摘掉，不能删整条规则
+        #（一条规则常挂多个协议，删整条会把同规则的其它协议一起改成直连）。
+        # 但若 route.final 是全局代理，仅摘掉后会回落到全局代理而不是直连，
+        # 这时必须补一条 inbound=[协议] -> direct 的显式规则覆盖 final。
+        if [ "$_final" != "direct" ] \
+            && ! jq -e '.outbounds[]? | select(.tag == "direct")' "$sbj" > /dev/null 2>&1; then
+            if ! jq '.outbounds = [{"type": "direct", "tag": "direct"}] + (.outbounds // [])' \
+                "$sbj" > "$SINGBOX_FOLDER_PATH/.sb.tmp" || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
+                rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+                red "❌ 写入 sb.json 失败，配置未更新，请检查磁盘空间或权限。"
+                menu_pause; return
+            fi
+        fi
+        local _add_direct=0
+        [ "$_final" != "direct" ] && _add_direct=1
+        if jq --arg p "$_tag" --argjson add_direct "$_add_direct" '
             . as $doc
             | ($doc.route.rules // []) as $R
             | ($R | map(select(.action == "sniff"))) as $sniff
             | ($R | map(select(.action == "resolve"))) as $resolve
             | ($R | map(select(.action != "sniff" and .action != "resolve"))) as $splits
+            | ($splits
+               | map(if (.inbound != null) and ((.inbound | index($p)) != null) then .inbound -= [$p] else . end)
+               | map(select((.inbound == null) or ((.inbound | length) > 0)))) as $cleaned
             | $doc
             | .route.rules = $sniff
-              + ($splits
-                 | map(if (.inbound != null) and ((.inbound | index($p)) != null) then .inbound -= [$p] else . end)
-                 | map(select((.inbound == null) or ((.inbound | length) > 0))))
+              + (if $add_direct == 1 then ($cleaned + [{inbound: [$p], outbound: "direct"}]) else $cleaned end)
               + $resolve
         ' "$sbj" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
             sbrestart
