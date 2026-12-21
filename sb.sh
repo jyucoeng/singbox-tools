@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================== 作者和版本信息 ==================
-VERSION="3.2.90(2026-12-21)"
+VERSION="3.2.91(2026-12-21)"
 AUTHOR="littleDoraemon"
 # ================== 作者和版本信息 结束 ==============
 
@@ -118,7 +118,16 @@ NG_VER_FILE="$SINGBOX_FOLDER_PATH/${_SB_NAME_ID}_ng_ver"
 
 
 
+# 记录用户是否显式传入 SNI / VLESS 伪装端口（必须在赋默认值之前取）
+_SB_ENV_HY_SNI="${hy_sni:-}"
+_SB_ENV_VL_SNI="${vl_sni:-}"
+_SB_ENV_TU_SNI="${tu_sni:-}"
+_SB_ENV_ANY_SNI="${any_sni:-}"
+
 # Environment variables for controlling CDN host and SNI values
+# 兼容旧变量名：只传 cdn_host / cdn_pt 时提升为新名，避免旧命令被新落盘默认值盖掉
+[ -z "${argo_cf_host:-}" ] && [ -n "${cdn_host:-}" ] && export argo_cf_host="$cdn_host"
+[ -z "${argo_cf_pt:-}" ] && [ -n "${cdn_pt:-}" ] && export argo_cf_pt="$cdn_pt"
 # CDN 共享参数：新名 argo_cf_host / argo_cf_pt 优先，兼容旧名 cdn_host / cdn_pt
 export cdn_host=${argo_cf_host:-${cdn_host:-"saas.sin.fan"}} # Default CDN host for vmess/trojan/vless  cdn.7zz.cn
 export hy_sni=${hy_sni:-"www.nazhumi.com"}    # Default SNI for hy2 protocol
@@ -237,6 +246,7 @@ HTTPS_CDN_PORTS_TEXT="$(IFS=,; printf '%s' "${HTTPS_CDN_PORTS[*]}")"
 HTTPS_CDN_PORTS_TEXT="${HTTPS_CDN_PORTS_TEXT//,/, }"
 
 # 默认 CDN 端口和 Vless SNI 端口（argo_cf_pt 优先，兼容旧名 cdn_pt）
+_SB_ENV_VL_SNI_PT="${vl_sni_pt:-}"
 cdn_pt="${argo_cf_pt:-${cdn_pt:-443}}"
 vl_sni_pt="${vl_sni_pt:-443}"
 
@@ -3306,6 +3316,14 @@ installsb() {
 
     insuuid
     write2SingboxFolders
+    # 落盘值回读：未显式传入时 write2SingboxFolders 会保留已有文件，
+    # 后面生成 sb.json 必须用同一份值（否则文件是自定义 SNI、配置却写成默认）
+    [ -s "$SINGBOX_FOLDER_PATH/vl_sni" ] \
+        && vl_sni="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/vl_sni" 2> /dev/null)"
+    [ -s "$SINGBOX_FOLDER_PATH/vl_sni_pt" ] \
+        && vl_sni_pt="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/vl_sni_pt" 2> /dev/null)"
+    [ -s "$SINGBOX_FOLDER_PATH/any_sni" ] \
+        && any_sni="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/any_sni" 2> /dev/null)"
 
     # Generate a self-signed cert for protocols that need TLS (hy2, tuic, anytls)
     if [ -n "$hyp" ] || [ -n "$tup" ] || [ -n "$anyp" ]; then
@@ -6415,11 +6433,28 @@ fs_write_or_keep() {
 write2SingboxFolders() {
     mkdir -p "$SINGBOX_FOLDER_PATH"
 
-    echo "${vl_sni}" > "$SINGBOX_FOLDER_PATH/vl_sni"
-    echo "${hy_sni}" > "$SINGBOX_FOLDER_PATH/hy_sni"
-    echo "${tu_sni}" > "$SINGBOX_FOLDER_PATH/tu_sni"
-    # any_sni 在 anytls 配置生成时处理，这里不覆盖
-    [ ! -s "$SINGBOX_FOLDER_PATH/any_sni" ] && echo "${any_sni}" > "$SINGBOX_FOLDER_PATH/any_sni"
+    # SNI 落盘：显式传入（环境变量或菜单选择）才覆盖；否则保留已落盘值（ins 重跑不丢自定义 SNI）
+    if [ -n "${_SB_ENV_HY_SNI:-}" ]; then
+        printf '%s\n' "$hy_sni" > "$SINGBOX_FOLDER_PATH/hy_sni"
+    else
+        fs_write_or_keep "$SINGBOX_FOLDER_PATH/hy_sni" "" "" "www.nazhumi.com"
+    fi
+    if [ -n "${_SB_ENV_VL_SNI:-}" ]; then
+        printf '%s\n' "$vl_sni" > "$SINGBOX_FOLDER_PATH/vl_sni"
+    else
+        fs_write_or_keep "$SINGBOX_FOLDER_PATH/vl_sni" "" "" "www.nazhumi.com"
+    fi
+    if [ -n "${_SB_ENV_TU_SNI:-}" ]; then
+        printf '%s\n' "$tu_sni" > "$SINGBOX_FOLDER_PATH/tu_sni"
+    else
+        fs_write_or_keep "$SINGBOX_FOLDER_PATH/tu_sni" "" "" "www.nazhumi.com"
+    fi
+    # any_sni：显式传入优先（之前文件存在时会忽略新传入值）；否则保留旧文件 / 写默认
+    if [ -n "${_SB_ENV_ANY_SNI:-}" ]; then
+        printf '%s\n' "$any_sni" > "$SINGBOX_FOLDER_PATH/any_sni"
+    else
+        fs_write_or_keep "$SINGBOX_FOLDER_PATH/any_sni" "" "" "www.nazhumi.com"
+    fi
     # Argo 共享参数落盘：新名 argo_cf_*；无 env 值则保留旧文件 / 从旧 cdn_* 迁移 / 默认
     fs_write_or_keep "$SINGBOX_FOLDER_PATH/argo_cf_host" "${argo_cf_host:-}" "$SINGBOX_FOLDER_PATH/cdn_host" "saas.sin.fan"
     fs_write_or_keep "$SINGBOX_FOLDER_PATH/argo_cf_pt"   "${argo_cf_pt:-}"   "$SINGBOX_FOLDER_PATH/cdn_pt"   "443"
@@ -6445,7 +6480,11 @@ write2SingboxFolders() {
         echo "$NGINX_DEFAULT_PORT" > "$SINGBOX_FOLDER_PATH/nginx_port"
     fi
 
-    echo "${vl_sni_pt}" > "$SINGBOX_FOLDER_PATH/vl_sni_pt"
+    if [ -n "${_SB_ENV_VL_SNI_PT:-}" ]; then
+        printf '%s\n' "$vl_sni_pt" > "$SINGBOX_FOLDER_PATH/vl_sni_pt"
+    else
+        fs_write_or_keep "$SINGBOX_FOLDER_PATH/vl_sni_pt" "" "" "443"
+    fi
 
     # ✅ 订阅开关落盘：同样只在显式传入时覆盖，避免 `sb ins` 静默把订阅关掉
     if [ -n "${_SB_ENV_SUBSCRIBE:-}" ]; then
@@ -7655,37 +7694,147 @@ _sb_cmd_state_save() {
     return 0
 }
 
+# SNI / VLESS 伪装端口的生效值：本次显式传入（环境变量或菜单选择）> 已落盘文件 > 当前值
+_sb_sni_eff() {
+    local _k="$1" _ev="${2:-}" _flag=""
+    case "$_k" in
+        hy_sni) _flag="${_SB_ENV_HY_SNI:-}" ;;
+        vl_sni) _flag="${_SB_ENV_VL_SNI:-}" ;;
+        vl_sni_pt) _flag="${_SB_ENV_VL_SNI_PT:-}" ;;
+        tu_sni) _flag="${_SB_ENV_TU_SNI:-}" ;;
+        any_sni) _flag="${_SB_ENV_ANY_SNI:-}" ;;
+    esac
+    if [ -n "$_flag" ]; then
+        printf '%s' "$_ev"
+        return 0
+    fi
+    if [ -s "$SINGBOX_FOLDER_PATH/$_k" ]; then
+        tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/$_k" 2> /dev/null
+        return 0
+    fi
+    printf '%s' "$_ev"
+    return 0
+}
+
+# 环境变量（本次显式传入）优先，否则读落盘文件；都没有返回空
+_sb_env_or_file() {
+    local _v="${1:-}" _f="${2:-}"
+    if [ -n "$_v" ]; then
+        printf '%s' "$_v"
+        return 0
+    fi
+    if [ -n "$_f" ] && [ -s "$_f" ]; then
+        tr -d '\r\n' < "$_f" 2> /dev/null
+    fi
+    return 0
+}
+
+# 读 submerge.conf 里的一个键（不 source，兼容带引号/空格的旧值）
+_sb_submerge_conf_get() {
+    local _k="$1" _line _key _val="" _found=0
+    [ -s "${SUBMERGE_CONF:-}" ] || return 0
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        _line="${_line%$'\r'}"
+        case "$_line" in '' | '#'*) continue ;; esac
+        case "$_line" in *=*) ;; *) continue ;; esac
+        _key="${_line%%=*}"
+        [ "$_key" = "$_k" ] || continue
+        _val="${_line#*=}"
+        case "$_val" in
+            \'*\') _val="${_val#\'}"; _val="${_val%\'}" ;;
+            \"*\") _val="${_val#\"}"; _val="${_val%\"}" ;;
+        esac
+        _found=1
+    done < "$SUBMERGE_CONF"
+    [ "$_found" = "1" ] && printf '%s' "$_val"
+    return 0
+}
+
 # 取某个参数「当前生效值」（用于判断菜单改参后旧的环境变量值是否已过期）
-# 覆盖 record_install_cmd 里生效值区跟踪的全部名字；认不出的名字返回空 → 保持原样
+# 覆盖 record_install_cmd 里生效值区跟踪的全部名字；认不出的名字返回 1 → 保持原样
+# 环境变量为空时必须回落到已装配置（否则新进程里跑一次菜单就会把安装命令记录里的值清掉）
 _sb_eff_val_for() {
     case "$1" in
-        uuid) printf '%s' "${uuid:-}" ;;
-        argo) printf '%s' "${argo:-}" ;;
+        uuid) _sb_env_or_file "${uuid:-}" "$SINGBOX_FOLDER_PATH/uuid" ;;
+        argo) argo_proto_list 2> /dev/null ;;
         ws_cdn) ws_cdn_val ws_cdn 2> /dev/null ;;
         nginx_pt) _eff_nginx_pt 2> /dev/null || printf '%s' "${nginx_pt:-}" ;;
-        argo_pt) printf '%s' "${argo_pt:-}" ;;
-        vlrt) printf '%s' "${vlrt:-}" ;;
-        hypt) printf '%s' "${hypt:-}" ;;
-        tupt) printf '%s' "${tupt:-}" ;;
-        anypt) printf '%s' "${anypt:-}" ;;
-        socks5pt) printf '%s' "${socks5pt:-}" ;;
-        socks5_username) printf '%s' "${socks5_username:-}" ;;
-        socks5_password) printf '%s' "${socks5_password:-}" ;;
-        hy_sni | vl_sni | vl_sni_pt | tu_sni | any_sni) printf '%s' "${!1:-}" ;;
+        argo_pt) _eff_argo_pt 2> /dev/null || printf '%s' "${argo_pt:-}" ;;
+        vlrt) _sb_env_or_file "${vlrt:-}" "$SINGBOX_FOLDER_PATH/port_vlr" ;;
+        hypt) _sb_env_or_file "${hypt:-}" "$SINGBOX_FOLDER_PATH/port_hy2" ;;
+        tupt) _sb_env_or_file "${tupt:-}" "$SINGBOX_FOLDER_PATH/port_tu" ;;
+        anypt) _sb_env_or_file "${anypt:-}" "$SINGBOX_FOLDER_PATH/port_any" ;;
+        socks5pt) _sb_env_or_file "${socks5pt:-}" "$SINGBOX_FOLDER_PATH/port_socks5" ;;
+        socks5_username) _sb_env_or_file "${socks5_username:-}" "$SINGBOX_FOLDER_PATH/socks5_user" ;;
+        socks5_password) _sb_env_or_file "${socks5_password:-}" "$SINGBOX_FOLDER_PATH/socks5_pass" ;;
+        socks5_wl_flag) _sb_env_or_file "${socks5_wl_flag:-}" "$SINGBOX_FOLDER_PATH/socks5_wl_flag" ;;
+        socks5_ips) _sb_env_or_file "${socks5_ips:-}" "$SINGBOX_FOLDER_PATH/socks5_ips" ;;
+        ippz)
+            if [ -n "${ippz:-}" ]; then
+                printf '%s' "$ippz"
+            elif [ "${_SB_MENU_COLLECTED:-0}" != "1" ]; then
+                return 1 # 非菜单场景且无环境变量：保留已记录值，不当作被清空
+            fi
+            ;;
+        out_ip)
+            if [ -n "${out_ip:-}" ]; then
+                printf '%s' "$out_ip"
+            elif [ "${_SB_MENU_COLLECTED:-0}" != "1" ]; then
+                return 1 # 同上：out_ip 没有落盘文件，菜单没参与时保留旧记录
+            fi
+            ;;
+        direct_host) _sb_env_or_file "${direct_host:-}" "$SINGBOX_FOLDER_PATH/direct_host" ;;
+        hy_sni | vl_sni | vl_sni_pt | tu_sni | any_sni) _sb_sni_eff "$1" "${!1:-}" ;;
         argo_cf_host | argo_cf_pt) ws_cdn_val "$1" 2> /dev/null ;;
-        agn) printf '%s' "${ARGO_DOMAIN:-${agn:-}}" ;;
-        agk) printf '%s' "${ARGO_AUTH:-${agk:-}}" ;;
+        cdn_host) ws_cdn_val argo_cf_host 2> /dev/null ;;
+        cdn_pt) ws_cdn_val argo_cf_pt 2> /dev/null ;;
+        argo_vmess_cf_host | argo_vmess_cf_pt | argo_vless_cf_host | argo_vless_cf_pt | argo_trojan_cf_host | argo_trojan_cf_pt)
+            ws_cdn_val "$1" 2> /dev/null ;;
+        agn)
+            if [ -n "${ARGO_DOMAIN:-}" ]; then
+                printf '%s' "$ARGO_DOMAIN"
+            elif [ -n "${agn:-}" ]; then
+                printf '%s' "$agn"
+            elif [ -s "$SINGBOX_FOLDER_PATH/argo_domain" ]; then
+                tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/argo_domain" 2> /dev/null
+            fi
+            ;;
+        agk)
+            if [ -n "${ARGO_AUTH:-}" ]; then
+                printf '%s' "$ARGO_AUTH"
+            elif [ -n "${agk:-}" ]; then
+                printf '%s' "$agk"
+            elif [ -s "$SINGBOX_FOLDER_PATH/sbargotoken" ]; then
+                tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/sbargotoken" 2> /dev/null
+            elif [ -s "$SINGBOX_FOLDER_PATH/tunnel.json" ]; then
+                tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/tunnel.json" 2> /dev/null
+            fi
+            ;;
         reality_private) _sb_reality_priv 2> /dev/null ;;
-        name) printf '%s' "${name:-}" ;;
+        name)
+            if [ -n "${name:-}" ]; then
+                printf '%s' "$name"
+            elif [ -s "$SINGBOX_FOLDER_PATH/name" ]; then
+                tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/name" 2> /dev/null | sed 's/-$//'
+            fi
+            ;;
         subscribe) get_subscribe_flag 2> /dev/null ;;
         REPORT_FLAG) submerge_auto_flag 2> /dev/null ;;
-        REPORT_BASE) printf '%s' "${REPORT_BASE:-}" ;;
-        REPORT_MACHINE) printf '%s' "${REPORT_MACHINE:-}" ;;
-        REPORT_TOKEN) printf '%s' "${REPORT_TOKEN:-}" ;;
-        REPORT_EXCLUDE) printf '%s' "${REPORT_EXCLUDE:-}" ;;
+        REPORT_BASE)
+            if [ -n "${REPORT_BASE:-}" ]; then printf '%s' "$REPORT_BASE"; else _sb_submerge_conf_get SUBMERGE_BASE; fi
+            ;;
+        REPORT_MACHINE)
+            if [ -n "${REPORT_MACHINE:-}" ]; then printf '%s' "$REPORT_MACHINE"; else _sb_submerge_conf_get SUBMERGE_MACHINE; fi
+            ;;
+        REPORT_TOKEN)
+            if [ -n "${REPORT_TOKEN:-}" ]; then printf '%s' "$REPORT_TOKEN"; else _sb_submerge_conf_get SUBMERGE_TOKEN; fi
+            ;;
+        REPORT_EXCLUDE)
+            if [ -n "${REPORT_EXCLUDE:-}" ]; then printf '%s' "$REPORT_EXCLUDE"; else _sb_submerge_conf_get SUBMERGE_EXCLUDE; fi
+            ;;
         ws_cdn_cf_host | ws_cdn_cf_pt | ws_cdn_sni | ws_cdn_vmess_* | ws_cdn_vless_* | ws_cdn_trojan_*)
             ws_cdn_val "$1" 2> /dev/null ;;
-        *) : ;;
+        *) return 1 ;;
     esac
 }
 
@@ -7717,7 +7866,7 @@ _sb_reality_priv() {
 # 用法：record_install_cmd <ins|rep|空>；空 = 沿用上次的执行方式（菜单改参刷新时用）
 record_install_cmd() {
     local _mode="${1:-}" _out="${_SB_CMD_OUT:-}" _f=""
-    local _pair _k _v _now _rp _ln _body="" _cnt=0 _n=0 _rawargs=""
+    local _pair _k _v _now _rp _ln _body="" _cnt=0 _n=0 _rawargs="" _wp=""
     local -a _pairs=()
 
     [ -n "${SINGBOX_FOLDER_PATH:-}" ] || return 0
@@ -7736,14 +7885,13 @@ record_install_cmd() {
         _pairs=( ${_SB_ST_PAIRS[@]+"${_SB_ST_PAIRS[@]}"} )
     fi
 
-    # 菜单里改过的参数：旧的环境变量值已过期，丢掉这条，让生效值区输出新值
+    # 菜单里改过的参数：旧的环境变量值已过期，丢掉这条（含被清空的值），让生效值区输出新值
     local -a _kept=()
     for _pair in ${_pairs[@]+"${_pairs[@]}"}; do
         _k="${_pair%%=*}"
         _v="${_pair#*=}"
-        _now="$(_sb_eff_val_for "$_k" 2> /dev/null)"
-        if [ -n "$_now" ] && [ "$_now" != "$_v" ]; then
-            continue
+        if _now="$(_sb_eff_val_for "$_k" 2> /dev/null)"; then
+            [ "$_now" = "$_v" ] || continue
         fi
         _kept[${#_kept[@]}]="$_pair"
     done
@@ -7764,27 +7912,36 @@ record_install_cmd() {
     done
 
     # 2) 生效值区：菜单安装没有环境变量，用当前实际生效的配置补齐
-    _sb_eff_add uuid "${uuid:-}"
-    _sb_eff_add argo "${argo:-}"
-    _sb_eff_add ws_cdn "$(ws_cdn_val ws_cdn 2> /dev/null || echo "${ws_cdn:-}")"
-    _sb_eff_add nginx_pt "$(_eff_nginx_pt 2> /dev/null || echo "${nginx_pt:-}")"
-    _sb_eff_add argo_pt "${argo_pt:-}"
-    _sb_eff_add vlrt "${vlrt:-}"
-    _sb_eff_add hypt "${hypt:-}"
-    _sb_eff_add tupt "${tupt:-}"
-    _sb_eff_add anypt "${anypt:-}"
-    _sb_eff_add socks5pt "${socks5pt:-}"
-    _sb_eff_add socks5_username "${socks5_username:-}"
-    _sb_eff_add socks5_password "${socks5_password:-}"
-    _sb_eff_add hy_sni "${hy_sni:-}"
-    _sb_eff_add vl_sni "${vl_sni:-}"
-    _sb_eff_add vl_sni_pt "${vl_sni_pt:-}"
-    _sb_eff_add tu_sni "${tu_sni:-}"
-    _sb_eff_add any_sni "${any_sni:-}"
-    _sb_eff_add argo_cf_host "$(ws_cdn_val argo_cf_host 2> /dev/null || echo "${argo_cf_host:-}")"
-    _sb_eff_add argo_cf_pt "$(ws_cdn_val argo_cf_pt 2> /dev/null || echo "${argo_cf_pt:-}")"
-    _sb_eff_add agn "${ARGO_DOMAIN:-${agn:-}}"
-    _sb_eff_add agk "${ARGO_AUTH:-${agk:-}}"
+    _sb_eff_add uuid "$(_sb_eff_val_for uuid)"
+    _sb_eff_add argo "$(_sb_eff_val_for argo)"
+    _sb_eff_add ws_cdn "$(_sb_eff_val_for ws_cdn)"
+    _sb_eff_add nginx_pt "$(_sb_eff_val_for nginx_pt)"
+    _sb_eff_add argo_pt "$(_sb_eff_val_for argo_pt)"
+    _sb_eff_add ippz "$(_sb_eff_val_for ippz)"
+    _sb_eff_add out_ip "$(_sb_eff_val_for out_ip)"
+    _sb_eff_add direct_host "$(_sb_eff_val_for direct_host)"
+    _sb_eff_add vlrt "$(_sb_eff_val_for vlrt)"
+    _sb_eff_add hypt "$(_sb_eff_val_for hypt)"
+    _sb_eff_add tupt "$(_sb_eff_val_for tupt)"
+    _sb_eff_add anypt "$(_sb_eff_val_for anypt)"
+    _sb_eff_add socks5pt "$(_sb_eff_val_for socks5pt)"
+    _sb_eff_add socks5_username "$(_sb_eff_val_for socks5_username)"
+    _sb_eff_add socks5_password "$(_sb_eff_val_for socks5_password)"
+    _sb_eff_add socks5_wl_flag "$(_sb_eff_val_for socks5_wl_flag)"
+    _sb_eff_add socks5_ips "$(_sb_eff_val_for socks5_ips)"
+    _sb_eff_add hy_sni "$(_sb_eff_val_for hy_sni)"
+    _sb_eff_add vl_sni "$(_sb_eff_val_for vl_sni)"
+    _sb_eff_add vl_sni_pt "$(_sb_eff_val_for vl_sni_pt)"
+    _sb_eff_add tu_sni "$(_sb_eff_val_for tu_sni)"
+    _sb_eff_add any_sni "$(_sb_eff_val_for any_sni)"
+    _sb_eff_add argo_cf_host "$(_sb_eff_val_for argo_cf_host)"
+    _sb_eff_add argo_cf_pt "$(_sb_eff_val_for argo_cf_pt)"
+    for _wp in vmess vless trojan; do
+        _sb_eff_add "argo_${_wp}_cf_host" "$(_sb_eff_val_for "argo_${_wp}_cf_host")"
+        _sb_eff_add "argo_${_wp}_cf_pt" "$(_sb_eff_val_for "argo_${_wp}_cf_pt")"
+    done
+    _sb_eff_add agn "$(_sb_eff_val_for agn)"
+    _sb_eff_add agk "$(_sb_eff_val_for agk)"
     _SB_WARN_REALITY=0
     _rp="$(_sb_reality_priv 2> /dev/null)"
     if [ -n "$_rp" ]; then
@@ -7793,22 +7950,21 @@ record_install_cmd() {
         # reality 开着却取不到私钥：不能静默漏记，重装会换 keypair 导致节点全变
         _SB_WARN_REALITY=1
     fi
-    _sb_eff_add name "${name:-}"
-    _sb_eff_add subscribe "$(get_subscribe_flag 2> /dev/null || echo "${subscribe:-}")"
-    _sb_eff_add REPORT_FLAG "$(submerge_auto_flag 2> /dev/null || echo "${REPORT_FLAG:-}")"
-    _sb_eff_add REPORT_BASE "${REPORT_BASE:-}"
-    _sb_eff_add REPORT_MACHINE "${REPORT_MACHINE:-}"
-    _sb_eff_add REPORT_TOKEN "${REPORT_TOKEN:-}"
-    _sb_eff_add REPORT_EXCLUDE "${REPORT_EXCLUDE:-}"
+    _sb_eff_add name "$(_sb_eff_val_for name)"
+    _sb_eff_add subscribe "$(_sb_eff_val_for subscribe)"
+    _sb_eff_add REPORT_FLAG "$(_sb_eff_val_for REPORT_FLAG)"
+    _sb_eff_add REPORT_BASE "$(_sb_eff_val_for REPORT_BASE)"
+    _sb_eff_add REPORT_MACHINE "$(_sb_eff_val_for REPORT_MACHINE)"
+    _sb_eff_add REPORT_TOKEN "$(_sb_eff_val_for REPORT_TOKEN)"
+    _sb_eff_add REPORT_EXCLUDE "$(_sb_eff_val_for REPORT_EXCLUDE)"
     # ws+ws+tls+cdn 专属参数（菜单里单独改的，也必须跟着记录）
-    _sb_eff_add ws_cdn_cf_host "$(ws_cdn_val ws_cdn_cf_host 2> /dev/null)"
-    _sb_eff_add ws_cdn_cf_pt "$(ws_cdn_val ws_cdn_cf_pt 2> /dev/null)"
-    _sb_eff_add ws_cdn_sni "$(ws_cdn_val ws_cdn_sni 2> /dev/null)"
-    local _wp=""
+    _sb_eff_add ws_cdn_cf_host "$(_sb_eff_val_for ws_cdn_cf_host)"
+    _sb_eff_add ws_cdn_cf_pt "$(_sb_eff_val_for ws_cdn_cf_pt)"
+    _sb_eff_add ws_cdn_sni "$(_sb_eff_val_for ws_cdn_sni)"
     for _wp in vmess vless trojan; do
-        _sb_eff_add "ws_cdn_${_wp}_cf_host" "$(ws_cdn_val "ws_cdn_${_wp}_cf_host" 2> /dev/null)"
-        _sb_eff_add "ws_cdn_${_wp}_cf_pt" "$(ws_cdn_val "ws_cdn_${_wp}_cf_pt" 2> /dev/null)"
-        _sb_eff_add "ws_cdn_${_wp}_sni" "$(ws_cdn_val "ws_cdn_${_wp}_sni" 2> /dev/null)"
+        _sb_eff_add "ws_cdn_${_wp}_cf_host" "$(_sb_eff_val_for "ws_cdn_${_wp}_cf_host")"
+        _sb_eff_add "ws_cdn_${_wp}_cf_pt" "$(_sb_eff_val_for "ws_cdn_${_wp}_cf_pt")"
+        _sb_eff_add "ws_cdn_${_wp}_sni" "$(_sb_eff_val_for "ws_cdn_${_wp}_sni")"
     done
     _n="${_SB_EFF_N:-0}"
 
@@ -8650,13 +8806,26 @@ query_ip_region() {
 menu_collect_install() {
     local _ans _ch _sel _has_all _has_vmess _has_trojan
     export _INTERACTIVE_MODE=1  # 标记：走交互式菜单安装（供 ins() 区分，无交互时「安装参数」日志才打印）
+    _SB_MENU_COLLECTED=0
 
-    # 清掉上一次运行残留的协议勾选：这些变量是 export 的，同一次会话里取消安装再进菜单时，
-    # 上一轮选的 hy2/tuic/anytls/socks5 会带着（menu_reload_proto_flags 只判断变量是否存在）
-    unset vlrt hypt tupt anypt socks5pt 2> /dev/null
+    # 清掉上一次运行残留的协议勾选与菜单输入：这些变量是 export 的，同一次会话里取消安装/
+    # 重进菜单时，上一轮的 ippz / out_ip / SNI / 账号密码 / 名称等会带着，导致回显与实际不一致
+    unset vlrt hypt tupt anypt socks5pt \
+        ippz out_ip direct_host uuid \
+        hy_sni vl_sni vl_sni_pt tu_sni any_sni \
+        socks5_username socks5_password socks5_wl_flag socks5_ips \
+        name reality_private reality_public ARGO_DOMAIN ARGO_AUTH agn agk \
+        argo_cf_host argo_cf_pt cdn_host cdn_pt \
+        argo_vmess_cf_host argo_vmess_cf_pt argo_vless_cf_host argo_vless_cf_pt \
+        argo_trojan_cf_host argo_trojan_cf_pt \
+        ws_cdn_cf_host ws_cdn_sni ws_cdn_cf_pt \
+        ws_cdn_vmess_cf_host ws_cdn_vmess_sni ws_cdn_vmess_cf_pt \
+        ws_cdn_vless_cf_host ws_cdn_vless_sni ws_cdn_vless_cf_pt \
+        ws_cdn_trojan_cf_host ws_cdn_trojan_sni ws_cdn_trojan_cf_pt 2> /dev/null
     # 菜单本次重新询问 subscribe / ws_cdn / nginx_pt：先清掉启动环境里的「显式指定」标记，
     # 后面按用户本次选择重新置位，否则 write2SingboxFolders 会保留旧文件而忽略菜单选择
-    unset _SB_ENV_NGINX_PT _SB_ENV_SUBSCRIBE _SB_ENV_WS_CDN 2> /dev/null
+    unset _SB_ENV_NGINX_PT _SB_ENV_SUBSCRIBE _SB_ENV_WS_CDN \
+        _SB_ENV_HY_SNI _SB_ENV_VL_SNI _SB_ENV_VL_SNI_PT _SB_ENV_TU_SNI _SB_ENV_ANY_SNI 2> /dev/null
 
     echo ""
     purple "===== 日志调试 ====="
@@ -9026,6 +9195,17 @@ menu_collect_install() {
         green "  ↳ VLESS 伪装端口=${vl_sni_pt:-443}, TUIC 伪装域名=${tu_sni:-www.nazhumi.com},"
         green "  ↳ AnyTLS 伪装域名=${any_sni:-www.nazhumi.com}"
     fi
+    # 菜单本次选择视为显式值：写回落盘（也避免回显与落盘不一致）
+    export hy_sni="${hy_sni:-www.nazhumi.com}"
+    export vl_sni="${vl_sni:-www.nazhumi.com}"
+    export vl_sni_pt="${vl_sni_pt:-443}"
+    export tu_sni="${tu_sni:-www.nazhumi.com}"
+    export any_sni="${any_sni:-www.nazhumi.com}"
+    _SB_ENV_HY_SNI="$hy_sni"
+    _SB_ENV_VL_SNI="$vl_sni"
+    _SB_ENV_VL_SNI_PT="$vl_sni_pt"
+    _SB_ENV_TU_SNI="$tu_sni"
+    _SB_ENV_ANY_SNI="$any_sni"
 
     # Argo 隧道配置（argo 已在“选择 Argo 隧道协议”处设置，这里直接使用）
     if [ -n "$argo" ]; then
@@ -9038,7 +9218,7 @@ menu_collect_install() {
         if [ "$_ans" = "1" ]; then
             green "  ↳ Argo 隧道: 临时隧道"
             # 选临时隧道就丢掉可能来自环境变量/上一次会话的固定隧道凭据
-            unset ARGO_DOMAIN ARGO_AUTH
+            unset ARGO_DOMAIN ARGO_AUTH agn agk
         else
             green "  ↳ Argo 隧道: 固定隧道 (默认)"
             reading "  请输入 Argo 域名: " _ans
@@ -9287,6 +9467,8 @@ menu_collect_install() {
     else
         green "  ↳ 节点名称前缀: 跳过 (默认)"
     fi
+    # 标记菜单已完整收集本轮参数（取消安装时清回 0，避免误清空已有安装命令记录）
+    _SB_MENU_COLLECTED=1
 }
 
 menu_show_selection() {
@@ -9343,6 +9525,7 @@ interactive_install() {
             break
         else
             red "已取消安装。"
+            _SB_MENU_COLLECTED=0
             sleep 1
             return
         fi
@@ -9376,6 +9559,7 @@ interactive_reinstall() {
             break
         else
             red "已取消。"
+            _SB_MENU_COLLECTED=0
             sleep 1
             return
         fi
@@ -9407,7 +9591,7 @@ interactive_nginx_menu() {
         reading "请输入选择: " _ch
         case "$_ch" in
             0) return ;;
-            1) nginx_start; green "✅ Nginx 已启动"; menu_pause ;;
+            1) if nginx_start; then green "✅ Nginx 已启动"; else red "❌ Nginx 启动失败（详见上方提示/日志）"; fi; menu_pause ;;
             2) nginx_stop; green "✅ Nginx 已停止"; menu_pause ;;
             3) nginx_restart; green "✅ Nginx 已重启"; menu_pause ;;
             *) yellow "无效选项"; sleep 1 ;;
@@ -9429,7 +9613,7 @@ interactive_service_menu() {
         case "$_ch" in
             0) return ;;
             1) sbrestart; argorestart; sleep 2; green "✅ 重启完成"; menu_pause ;;
-            2) update_singbox && sbrestart; green "✅ 内核更新完成"; menu_pause ;;
+            2) if update_singbox && sbrestart; then green "✅ 内核更新完成"; else red "❌ 内核更新失败（详见上方提示/日志）"; fi; menu_pause ;;
             3) interactive_nginx_menu ;;
             *) yellow "无效选项"; sleep 1 ;;
         esac
@@ -9502,7 +9686,7 @@ regen_nginx_and_restart() {
 
 # 端口修改子菜单
 edit_ports_menu() {
-    local _sel _port _is_port _desc _tag _need_nginx _need_argo
+    local _sel _port _is_port _desc _tag _need_nginx _need_argo _conflict _chk_file _chk_val
     while true; do
         clear
         green "========= [4][1] 节点配置修改 → 端口修改 ========="
@@ -9555,7 +9739,43 @@ edit_ports_menu() {
         NEW_PORT=""
         ask_new_port "$_desc" || { menu_pause; continue; }
         _port="$NEW_PORT"
+        # 端口冲突校验：不要等写进文件/重启后才发现端口撞上 nginx / Argo / 其它协议
+        _conflict=""
+        for _chk_file in port_tr port_vm_ws port_vl_ws port_vlr port_hy2 port_tu port_any port_socks5 argoport; do
+            [ "$_chk_file" = "$_file" ] && continue
+            [ -s "$SINGBOX_FOLDER_PATH/$_chk_file" ] || continue
+            _chk_val="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/$_chk_file" 2> /dev/null)"
+            [ -n "$_chk_val" ] && [ "$_chk_val" = "$_port" ] && { _conflict="$_chk_file"; break; }
+        done
+        if [ -z "$_conflict" ] && [ "$_sel" != "8" ]; then
+            if [ -x "$SB_NGINX_BIN" ] || [ -s "$SINGBOX_FOLDER_PATH/nginx_port" ] || [ -s "$SINGBOX_FOLDER_PATH/subscribe" ]; then
+                _chk_val="$(_eff_nginx_pt)"
+                [ "$_chk_val" = "$_port" ] && _conflict="订阅/Nginx 端口"
+            fi
+            if [ -z "$_conflict" ] && [ -x "$SB_NGINX_BIN" ]; then
+                _chk_val="$(_eff_argo_pt)"
+                [ "$_chk_val" = "$_port" ] && _conflict="Argo 端口"
+            fi
+        elif [ -z "$_conflict" ] && [ "$_sel" = "8" ]; then
+            if [ -x "$SB_NGINX_BIN" ] || [ -s "$SINGBOX_FOLDER_PATH/nginx_port" ] || [ -s "$SINGBOX_FOLDER_PATH/subscribe" ]; then
+                _chk_val="$(_eff_nginx_pt)"
+                [ "$_chk_val" = "$_port" ] && _conflict="订阅/Nginx 端口"
+            fi
+        fi
+        if [ -n "$_conflict" ]; then
+            red "❌ 端口 ${_port} 与 ${_conflict} 重复，未修改"
+            menu_pause
+            continue
+        fi
         echo "$_port" > "$SINGBOX_FOLDER_PATH/$_file"
+        # 同步会话内环境变量：install_cmd 记录与本次后续操作都按新端口走
+        case "$_sel" in
+            4) export vlrt="$_port" ;;
+            5) export hypt="$_port" ;;
+            6) export tupt="$_port" ;;
+            7) export anypt="$_port" ;;
+            9) export socks5pt="$_port" ;;
+        esac
 
         if [ -n "$_need_argo" ]; then
             # Argo 端口：更新 tunnel.yml 回源端口 + nginx 监听 + 重启 cloudflared
@@ -9584,15 +9804,16 @@ edit_ports_menu() {
 # 开启节点订阅（原本只能在安装时选择，装完后没有入口）
 # 流程：询问 Nginx 端口 → 写 subscribe 落盘 → 安装/配置并启动沙箱 Nginx → 刷新防火墙 → 生成订阅文件
 _enable_subscription() {
-    local _np _ap
+    local _np _ap _old_np
     _np="$(menu_ask_port "订阅 (Nginx)" "$NGINX_DEFAULT_PORT")"
     [ -n "$_np" ] || return 1
-    # nginx_pt 与 argo_pt 不能相同，否则监听冲突
-    _ap="$(read_port_file argoport)"
+    # nginx_pt 与 argo_pt 不能相同，否则监听冲突（用生效值：argoport 文件可能还不存在）
+    _ap="$(_eff_argo_pt)"
     if [ -n "$_ap" ] && [ "$_np" = "$_ap" ]; then
         red "❌ 订阅端口不能与 Argo 端口 (${_ap}) 相同，请重新选择"
         return 1
     fi
+    _old_np="$(read_port_file nginx_port)"
     echo "$_np" > "$SINGBOX_FOLDER_PATH/nginx_port"
     echo "true" > "$SINGBOX_FOLDER_PATH/subscribe"
     export nginx_pt="$_np"
@@ -9602,6 +9823,12 @@ _enable_subscription() {
         red "❌ 开启订阅失败：Nginx 安装/配置失败，已回滚为未开启"
         echo "false" > "$SINGBOX_FOLDER_PATH/subscribe"
         export subscribe="false"
+        if [ -n "$_old_np" ]; then
+            printf '%s\n' "$_old_np" > "$SINGBOX_FOLDER_PATH/nginx_port"
+            export nginx_pt="$_old_np"
+        else
+            rm -f "$SINGBOX_FOLDER_PATH/nginx_port" 2> /dev/null
+        fi
         return 1
     fi
     nginx_restart > /dev/null 2>&1 || true
@@ -9615,7 +9842,7 @@ _enable_subscription() {
 
 # 订阅设置子菜单（修改订阅端口 / 开启订阅 / 取消订阅）
 edit_subscription_menu() {
-    local _sel _np _sub_on
+    local _sel _np _sub_on _old_np _old_nginx_pt
     while true; do
         clear
         green "========= [4][2] 节点配置修改 → 订阅设置 ========="
@@ -9645,10 +9872,27 @@ edit_subscription_menu() {
                     NEW_PORT=""
                     ask_new_port "订阅 (Nginx)" || { menu_pause; continue; }
                     _np="$NEW_PORT"
+                    _old_np="$(read_port_file nginx_port)"
+                    _old_nginx_pt="${nginx_pt:-}"
                     echo "$_np" > "$SINGBOX_FOLDER_PATH/nginx_port"
                     export nginx_pt="$_np"
                     export subscribe="$(get_subscribe_flag)"
-                    setup_nginx_subscribe > /dev/null 2>&1 && nginx_restart
+                    # 配置生成失败（如与 Argo 端口冲突）必须回滚端口并提示，不能静默报成功
+                    if ! setup_nginx_subscribe; then
+                        red "❌ 订阅端口修改失败，已恢复原端口: ${_old_np:-未设置}"
+                        if [ -n "$_old_np" ]; then
+                            printf '%s\n' "$_old_np" > "$SINGBOX_FOLDER_PATH/nginx_port"
+                            export nginx_pt="$_old_np"
+                        else
+                            rm -f "$SINGBOX_FOLDER_PATH/nginx_port" 2> /dev/null
+                            export nginx_pt="${_old_nginx_pt:-$NGINX_DEFAULT_PORT}"
+                        fi
+                        # 重写回原端口的 nginx 配置，避免 conf 残留失败那次的新端口
+                        setup_nginx_subscribe > /dev/null 2>&1 || true
+                        menu_pause
+                        continue
+                    fi
+                    nginx_restart
                     refresh_firewall_rules
                     update_subscription_file
                     green "✅ 订阅端口修改操作已完成！新端口: ${_np}"
@@ -9690,6 +9934,8 @@ _edit_proto_param() {
     [ -z "$_v" ] && { yellow "已取消"; return 0; }
     if [ "$_v" = "-" ]; then
         rm -f "$SINGBOX_FOLDER_PATH/$_k"
+        # 同步清掉同名环境变量（ws_cdn_val 环境变量优先，否则本次会话仍读旧值）
+        unset "$_k" 2> /dev/null
         refresh_sb_and_sub
         green "✅ 已清除 ${_tip}，该协议回退到共享值"
         return 0
@@ -9709,6 +9955,7 @@ _edit_proto_param() {
             fi ;;
     esac
     printf '%s\n' "$_v" > "$SINGBOX_FOLDER_PATH/$_k"
+    export "$_k=$_v"
     refresh_sb_and_sub
     green "✅ ${_tip} 已修改为: ${_v}"
     return 0
@@ -9784,6 +10031,7 @@ edit_snis_menu() {
                 [ -z "$_val" ] && { yellow "已取消"; menu_pause; continue; }
                 echo "$_val" > "$SINGBOX_FOLDER_PATH/argo_cf_host"
                 echo "$_val" > "$SINGBOX_FOLDER_PATH/cdn_host"
+                export argo_cf_host="$_val" cdn_host="$_val"
                 refresh_sb_and_sub
                 green "✅ Argo CF 优选域名修改操作已完成！新值: ${_val}"
                 menu_pause
@@ -9796,6 +10044,7 @@ edit_snis_menu() {
                 fi
                 echo "$_val" > "$SINGBOX_FOLDER_PATH/argo_cf_pt"
                 echo "$_val" > "$SINGBOX_FOLDER_PATH/cdn_pt"
+                export argo_cf_pt="$_val" cdn_pt="$_val"
                 refresh_sb_and_sub
                 green "✅ Argo CF 优选端口修改操作已完成！新值: ${_val}"
                 menu_pause
@@ -9804,6 +10053,7 @@ edit_snis_menu() {
                 reading "请输入新的 Hysteria2 伪装域名 (留空=取消): " _val
                 [ -z "$_val" ] && { yellow "已取消"; menu_pause; continue; }
                 echo "$_val" > "$SINGBOX_FOLDER_PATH/hy_sni"
+                export hy_sni="$_val"
                 refresh_sb_and_sub
                 green "✅ Hysteria2 伪装域名修改操作已完成！新值: ${_val}"
                 menu_pause
@@ -9812,6 +10062,7 @@ edit_snis_menu() {
                 reading "请输入新的 VLESS 伪装域名 (留空=取消): " _val
                 [ -z "$_val" ] && { yellow "已取消"; menu_pause; continue; }
                 echo "$_val" > "$SINGBOX_FOLDER_PATH/vl_sni"
+                export vl_sni="$_val"
                 [ -s "$SINGBOX_FOLDER_PATH/sb.json" ] && \
                     jq --arg v "$_val" '(.inbounds[]? | select(.tag == "vless-reality-vision-sb")) .tls.server_name = $v | (.inbounds[]? | select(.tag == "vless-reality-vision-sb")) .tls.reality.handshake.server = $v' \
                     "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"
@@ -9824,6 +10075,7 @@ edit_snis_menu() {
                 ask_new_port "VLESS 伪装" || { menu_pause; continue; }
                 _val="$NEW_PORT"
                 echo "$_val" > "$SINGBOX_FOLDER_PATH/vl_sni_pt"
+                export vl_sni_pt="$_val"
                 jq --argjson p "$_val" '(.inbounds[]? | select(.tag == "vless-reality-vision-sb")) .tls.reality.handshake.server_port = $p' \
                     "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"
                 refresh_sb_and_sub
@@ -9834,6 +10086,7 @@ edit_snis_menu() {
                 reading "请输入新的 TUIC 伪装域名 (留空=取消): " _val
                 [ -z "$_val" ] && { yellow "已取消"; menu_pause; continue; }
                 echo "$_val" > "$SINGBOX_FOLDER_PATH/tu_sni"
+                export tu_sni="$_val"
                 refresh_sb_and_sub
                 green "✅ TUIC 伪装域名修改操作已完成！新值: ${_val}"
                 menu_pause
@@ -9842,6 +10095,7 @@ edit_snis_menu() {
                 reading "请输入新的 AnyTLS 伪装域名 (留空=取消): " _val
                 [ -z "$_val" ] && { yellow "已取消"; menu_pause; continue; }
                 echo "$_val" > "$SINGBOX_FOLDER_PATH/any_sni"
+                export any_sni="$_val"
                 [ -s "$SINGBOX_FOLDER_PATH/sb.json" ] && \
                     jq --arg v "$_val" '(.inbounds[]? | select(.tag == "anytls-sb")) .tls.server_name = $v' \
                     "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"
@@ -9853,6 +10107,7 @@ edit_snis_menu() {
                 reading "请输入新的 WS-CDN 共享域名（CDN 连接入口，留空=取消）: " _val
                 [ -z "$_val" ] && { yellow "已取消"; menu_pause; continue; }
                 echo "$_val" > "$SINGBOX_FOLDER_PATH/ws_cdn_cf_host"
+                export ws_cdn_cf_host="$_val"
                 refresh_sb_and_sub
                 green "✅ WS-CDN 共享域名修改操作已完成！新值: ${_val}"
                 menu_pause
@@ -9861,6 +10116,7 @@ edit_snis_menu() {
                 reading "请输入新的 WS-CDN 共享 SNI（真实回源域名，Host/SNI 用，留空=取消）: " _val
                 [ -z "$_val" ] && { yellow "已取消"; menu_pause; continue; }
                 echo "$_val" > "$SINGBOX_FOLDER_PATH/ws_cdn_sni"
+                export ws_cdn_sni="$_val"
                 refresh_sb_and_sub
                 green "✅ WS-CDN 共享 SNI 修改操作已完成！新值: ${_val}"
                 menu_pause
@@ -9872,6 +10128,7 @@ edit_snis_menu() {
                     red "❌ 仅限 HTTPS 系端口 (${HTTPS_CDN_PORTS_TEXT})"; menu_pause; continue
                 fi
                 echo "$_val" > "$SINGBOX_FOLDER_PATH/ws_cdn_cf_pt"
+                export ws_cdn_cf_pt="$_val"
                 refresh_sb_and_sub
                 green "✅ WS-CDN 共享端口修改操作已完成！新值: ${_val}"
                 menu_pause
@@ -9880,6 +10137,7 @@ edit_snis_menu() {
                 reading "请输入新的 Vmess 专属优选域名（连接地址，留空=取消）: " _val
                 [ -z "$_val" ] && { yellow "已取消"; menu_pause; continue; }
                 echo "$_val" > "$SINGBOX_FOLDER_PATH/ws_cdn_vmess_cf_host"
+                export ws_cdn_vmess_cf_host="$_val"
                 refresh_sb_and_sub
                 green "✅ Vmess 专属优选域名修改操作已完成！新值: ${_val}"
                 menu_pause
@@ -9888,6 +10146,7 @@ edit_snis_menu() {
                 reading "请输入新的 Vless 专属优选域名（连接地址，留空=取消）: " _val
                 [ -z "$_val" ] && { yellow "已取消"; menu_pause; continue; }
                 echo "$_val" > "$SINGBOX_FOLDER_PATH/ws_cdn_vless_cf_host"
+                export ws_cdn_vless_cf_host="$_val"
                 refresh_sb_and_sub
                 green "✅ Vless 专属优选域名修改操作已完成！新值: ${_val}"
                 menu_pause
@@ -9896,6 +10155,7 @@ edit_snis_menu() {
                 reading "请输入新的 Trojan 专属优选域名（连接地址，留空=取消）: " _val
                 [ -z "$_val" ] && { yellow "已取消"; menu_pause; continue; }
                 echo "$_val" > "$SINGBOX_FOLDER_PATH/ws_cdn_trojan_cf_host"
+                export ws_cdn_trojan_cf_host="$_val"
                 refresh_sb_and_sub
                 green "✅ Trojan 专属优选域名修改操作已完成！新值: ${_val}"
                 menu_pause
@@ -9926,7 +10186,7 @@ edit_snis_menu() {
 
 # Argo 隧道修改子菜单（切换固定/临时、取消、切换协议）
 edit_argo_menu() {
-    local _sel _vlvm _argodomain _mode _tmp _d _a _tpid
+    local _sel _vlvm _argodomain _mode _tmp _d _a _tpid _aport
     while true; do
         clear
         green "========= [4][4] 节点配置修改 → Argo 隧道修改 ========="
@@ -9989,6 +10249,9 @@ edit_argo_menu() {
                     chmod 600 "$SINGBOX_FOLDER_PATH/sbargotoken" 2> /dev/null || true
                 fi
                 export ARGO_AUTH="$_a" ARGO_DOMAIN="$_d"
+                # 固定隧道同样需要 argoport（菜单显示 / 统一端口解析），缺失时按生效端口补上
+                _aport="$(_eff_argo_pt)"
+                printf '%s\n' "$_aport" > "$SINGBOX_FOLDER_PATH/argoport" 2> /dev/null
                 # 临时隧道是 nohup 起的，不受 argo.service 管理；切固定前先结束旧临时隧道，避免双进程
                 _tpid="$(_argo_pid)"
                 if [ -n "$_tpid" ]; then
@@ -10001,6 +10264,10 @@ edit_argo_menu() {
                     menu_pause; continue
                 fi
                 argorestart
+                if [ -x "$SB_NGINX_BIN" ]; then
+                    setup_nginx_subscribe > /dev/null 2>&1 || true
+                    sb_nginx_running && nginx_restart
+                fi
                 refresh_sb_and_sub
                 green "✅ 切换固定 Argo 隧道操作已完成！"
                 echo ""
@@ -10009,7 +10276,7 @@ edit_argo_menu() {
                 ;;
             2)
                 rm -f "$SINGBOX_FOLDER_PATH/tunnel.yml" "$SINGBOX_FOLDER_PATH/tunnel.json" "$SINGBOX_FOLDER_PATH/sbargotoken" "$SINGBOX_FOLDER_PATH/argo_domain"
-                unset ARGO_DOMAIN ARGO_AUTH
+                unset ARGO_DOMAIN ARGO_AUTH agn agk
                 # 固定隧道是服务托管的：不停服务的话 Restart=always 会把旧的固定隧道拉回来
                 if [ -f /etc/systemd/system/argo.service ] && command -v systemctl > /dev/null 2>&1; then
                     systemctl stop argo > /dev/null 2>&1
@@ -10024,7 +10291,15 @@ edit_argo_menu() {
                 fi
                 pkill -15 -f "$SINGBOX_FOLDER_PATH/cloudflared" 2> /dev/null
                 sleep 1
-                start_argo_no_daemon "temp" "" "$(_eff_argo_pt)"
+                # 临时隧道必须落盘 argoport：看门狗/重启都靠它判断与回源
+                _aport="$(_eff_argo_pt)"
+                [ -n "$_aport" ] || _aport="$ARGO_DEFAULT_PORT"
+                printf '%s\n' "$_aport" > "$SINGBOX_FOLDER_PATH/argoport" 2> /dev/null
+                if [ -x "$SB_NGINX_BIN" ]; then
+                    setup_nginx_subscribe > /dev/null 2>&1 || true
+                    sb_nginx_running && nginx_restart
+                fi
+                start_argo_no_daemon "temp" "" "$_aport"
                 wait_and_check_argo "临时"
                 refresh_sb_and_sub
                 green "✅ 切换临时 Argo 隧道操作已完成！"
@@ -10056,7 +10331,7 @@ edit_argo_menu() {
                     "$SINGBOX_FOLDER_PATH/argoport" "$LOGS_DIR/argo.pid" "$LOGS_DIR/argo.log"
                 rm -f "$SINGBOX_FOLDER_PATH"/argo_*_cf_host "$SINGBOX_FOLDER_PATH"/argo_*_cf_pt \
                     "$SINGBOX_FOLDER_PATH"/argo_*_proto 2> /dev/null
-                unset argo ARGO_DOMAIN ARGO_AUTH
+                unset argo ARGO_DOMAIN ARGO_AUTH agn agk
                 # argoport 已删，_eff_argo_pt 回落到默认端口：若沙箱 nginx 已装，同步配置与监听端口
                 # （否则以后重新启用 Argo 时 cloudflared 回源到默认端口而 nginx 仍监听旧端口）
                 if [ -x "$SB_NGINX_BIN" ]; then
@@ -10377,6 +10652,7 @@ edit_socks5_whitelist_menu() {
             0) return ;;
             1)
                 printf '%s\n' "true" > "$SINGBOX_FOLDER_PATH/socks5_wl_flag"
+                export socks5_wl_flag="true"
                 if [ -s "$SINGBOX_FOLDER_PATH/socks5_ips" ] && [ -n "$(cat "$SINGBOX_FOLDER_PATH/socks5_ips" | tr -d '\r\n')" ]; then
                     _rebuild_socks5_whitelist_rules
                     sbrestart
@@ -10389,6 +10665,7 @@ edit_socks5_whitelist_menu() {
                 ;;
             2)
                 printf '%s\n' "false" > "$SINGBOX_FOLDER_PATH/socks5_wl_flag"
+                export socks5_wl_flag="false"
                 _rebuild_socks5_whitelist_rules
                 sbrestart
                 green "✅ Socks5 IP白名单已关闭（所有IP均可访问）"
@@ -10405,15 +10682,19 @@ edit_socks5_whitelist_menu() {
                     # 去除首尾空格
                     _input=$(printf '%s' "$_input" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
                     printf '%s\n' "$_input" > "$SINGBOX_FOLDER_PATH/socks5_ips"
+                    export socks5_ips="$_input"
                     green "✅ 白名单IP已更新：${_input}"
                     # 自动开启白名单
                     printf '%s\n' "true" > "$SINGBOX_FOLDER_PATH/socks5_wl_flag"
+                    export socks5_wl_flag="true"
                     _rebuild_socks5_whitelist_rules
                     sbrestart
                     green "✅ Socks5 IP白名单已生效"
                 else
                     printf '' > "$SINGBOX_FOLDER_PATH/socks5_ips"
+                    export socks5_ips=""
                     printf '%s\n' "false" > "$SINGBOX_FOLDER_PATH/socks5_wl_flag"
+                    export socks5_wl_flag="false"
                     _rebuild_socks5_whitelist_rules
                     sbrestart
                     yellow "白名单IP已清空，白名单已关闭"
@@ -10597,6 +10878,7 @@ edit_mask_host_menu() {
                 reading "  请输入对外域名 (留空回车=取消): " _in
                 if [ -n "$_in" ] && is_valid_domain "$_in"; then
                     printf '%s\n' "$_in" > "$SINGBOX_FOLDER_PATH/direct_host"
+                    export direct_host="$_in"
                     local _mgrg
                     _mgrg="$(safe_query_region "$_in")"
                     if [ -n "$_mgrg" ]; then
@@ -10615,6 +10897,7 @@ edit_mask_host_menu() {
                 ;;
             2)
                 rm -f "$SINGBOX_FOLDER_PATH/direct_host" 2> /dev/null || true
+                unset direct_host 2> /dev/null
                 green "✅ 已清除对外域名，直连链接恢复使用真实 IP。"
                 refresh_sb_and_sub
                 menu_pause
@@ -10758,11 +11041,13 @@ edit_identity_menu() {
                 reading "  请输入新的节点名称前缀 (回车=清除前缀): " _val
                 if [ -z "$_val" ]; then
                     rm -f "$SINGBOX_FOLDER_PATH/name"
+                    unset name 2> /dev/null
                     green "  ↳ 已清除节点名称前缀（节点名恢复为 hy2-xxx 等默认形式）"
                 else
                     # 落盘格式为「前缀-」，与安装时 set_sbyx 保持一致
                     _val="$(printf '%s' "$_val" | tr -d '\r\n')"
                     printf '%s-\n' "$_val" > "$SINGBOX_FOLDER_PATH/name"
+                    export name="$_val"
                     green "  ↳ 节点名称前缀: ${_val}"
                 fi
                 regenerate_links_and_sub > /dev/null 2>&1
@@ -10780,6 +11065,7 @@ edit_identity_menu() {
                 fi
                 printf '%s\n' "$_val" > "$SINGBOX_FOLDER_PATH/socks5_user"
                 chmod 600 "$SINGBOX_FOLDER_PATH/socks5_user" 2> /dev/null || true
+                export socks5_username="$_val"
                 jq --arg u "$_val" \
                     '(.inbounds[]? | select(.tag == "socks5-sb") | .users[0].username) = $u' \
                     "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
@@ -10799,6 +11085,7 @@ edit_identity_menu() {
                 fi
                 printf '%s\n' "$_val" > "$SINGBOX_FOLDER_PATH/socks5_pass"
                 chmod 600 "$SINGBOX_FOLDER_PATH/socks5_pass" 2> /dev/null || true
+                export socks5_password="$_val"
                 jq --arg p "$_val" \
                     '(.inbounds[]? | select(.tag == "socks5-sb") | .users[0].password) = $p' \
                     "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
@@ -11804,7 +12091,7 @@ delete_rule_menu() {
 # 添加 Socks5/HTTP 代理出站
 add_socks5_proxy() {
      local _proxy_url _proto _outbound_type _after_proto _tag_from_url _user_pass _host_port
-     local _user _password _decoded _server _port _check_proto _proxy_auth
+     local _user _password _decoded _server _port _check_proto _proxy_auth _proxy_host
      local _tag _force_add _test_result
      clear
      green "========= [5][3] 分流管理 → 添加 Socks5/HTTP 出站 ========="
@@ -11877,7 +12164,12 @@ add_socks5_proxy() {
 
     # 一律用本机 curl 穿代理自测：--proxy 直接交给代理本身，账号密码只到达代理这一方，
     # 不把含凭据的代理 URL 发给任何第三方检测 API（旧版发给 check.socks5.cmliussss.net 会泄露凭据）
-    _test_result=$(curl -s --max-time 8 --proxy "${_check_proto}://${_proxy_auth}${_server}:${_port}" "https://api.ip.sb/ip" 2>/dev/null)
+    # IPv6 代理地址在 URL 里必须带方括号，否则 curl 解析失败（[2001:db8::1]:1080）
+    _proxy_host="$_server"
+    case "$_server" in
+        *:*) _proxy_host="[$_server]" ;;
+    esac
+    _test_result=$(curl -s --max-time 8 --proxy "${_check_proto}://${_proxy_auth}${_proxy_host}:${_port}" "https://api.ip.sb/ip" 2>/dev/null)
     if [ -z "$_test_result" ]; then
         yellow "警告：经代理访问外网失败（请确认代理在运行、账号密码正确）"
         reading "是否仍然添加此代理？(y/n): " _force_add
