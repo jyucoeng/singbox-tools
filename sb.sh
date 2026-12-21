@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================== 作者和版本信息 ==================
-VERSION="3.2.89(2026-12-21)"
+VERSION="3.2.90(2026-12-21)"
 AUTHOR="littleDoraemon"
 # ================== 作者和版本信息 结束 ==============
 
@@ -2720,7 +2720,7 @@ update_singbox() {
     }
     mv "/tmp/sing-box-${sb_ver}-linux-${cpu}${sb_lib_suffix}/sing-box" "$SINGBOX_FOLDER_PATH/sing-box"
     rm -f "$tmp_archive"
-    rm -rf "/tmp/sing-box-${sb_ver}-linux-${cpu}" 2> /dev/null || true
+    rm -rf "/tmp/sing-box-${sb_ver}-linux-${cpu}${sb_lib_suffix}" 2> /dev/null || true
 
     chmod +x "$SINGBOX_FOLDER_PATH/sing-box"
     # 完整性校验：二进制能运行且版本号必须等于期望版本，防止被替换/损坏
@@ -3266,6 +3266,23 @@ ws_cdn_sub_host() {
     [ -n "$h" ] || { ws_cdn_proto_enabled vless && h="$(ws_cdn_val ws_cdn_vless_sni)"; }
     [ -n "$h" ] || { ws_cdn_proto_enabled trojan && h="$(ws_cdn_val ws_cdn_trojan_sni)"; }
     printf '%s' "$h"
+}
+
+# 订阅的 CDN 端口：与 ws_cdn_sub_host 选中的协议保持同一档（共享 SNI → 共享端口；
+# 回退到某协议专属 SNI 时优先该协议专属端口，再回退共享端口）
+ws_cdn_sub_port() {
+    local pt=""
+    if [ -z "$(ws_cdn_val ws_cdn_sni)" ]; then
+        if ws_cdn_proto_enabled vmess && [ -n "$(ws_cdn_val ws_cdn_vmess_sni)" ]; then
+            pt="$(ws_cdn_val ws_cdn_vmess_cf_pt)"
+        elif ws_cdn_proto_enabled vless && [ -n "$(ws_cdn_val ws_cdn_vless_sni)" ]; then
+            pt="$(ws_cdn_val ws_cdn_vless_cf_pt)"
+        elif ws_cdn_proto_enabled trojan && [ -n "$(ws_cdn_val ws_cdn_trojan_sni)" ]; then
+            pt="$(ws_cdn_val ws_cdn_trojan_cf_pt)"
+        fi
+    fi
+    [ -n "$pt" ] || pt="$(ws_cdn_val ws_cdn_cf_pt)"
+    normalize_cdn_pt "${pt:-443}" 443
 }
 
 installsb() {
@@ -4126,8 +4143,15 @@ if [ "\$_ngx_managed" = "0" ] && [ -x "\$NGINX_BIN" ]; then
         _alive=0
         if [ -n "\$_pid" ] && kill -0 "\$_pid" 2>/dev/null; then
             _alive=1
-            # pid 可能被系统复用给别的进程，确认一下确实是 nginx
-            if [ -r "/proc/\$_pid/comm" ] && ! grep -qi nginx "/proc/\$_pid/comm" 2>/dev/null; then
+            # pid 可能被系统复用给别的进程：只认 exe 为本脚本沙箱 nginx 的进程
+            # （不能只看 comm=nginx：复用给系统/宝塔 nginx 时会误判「沙箱 nginx 还活着」）
+            _pex=\$(readlink "/proc/\$_pid/exe" 2>/dev/null)
+            if [ -n "\$_pex" ]; then
+                case "\$_pex" in
+                    "\$NGINX_BIN" | "\$NGINX_BIN (deleted)") ;;
+                    *) _alive=0 ;;
+                esac
+            elif [ -r "/proc/\$_pid/comm" ] && ! grep -qi nginx "/proc/\$_pid/comm" 2>/dev/null; then
                 _alive=0
             fi
         fi
@@ -4155,6 +4179,7 @@ fi
 # 另外：抢锁目录 5 分钟自动老化（sb-cmd sub 被 kill 时 rmdir 不执行会永久卡死）；
 # 进程探测走 pid 文件 + /proc（原来的 pgrep -f 会被管理员命令行误匹配，导致漏拉隧道）。
 if [ -s "$SINGBOX_FOLDER_PATH/argoport" ] \
+    && { [ -s "$SINGBOX_FOLDER_PATH/argo" ] || [ -s "$SINGBOX_FOLDER_PATH/vlvm" ]; } \
     && [ ! -f "$SINGBOX_FOLDER_PATH/tunnel.yml" ] \
     && [ ! -f "$SINGBOX_FOLDER_PATH/sbargotoken" ]; then
     _adom=\$(cat "$SINGBOX_FOLDER_PATH/argo_domain" 2>/dev/null | tr -d '\r\n')
@@ -6432,7 +6457,11 @@ write2SingboxFolders() {
     # ✅ ws+ws+tls+cdn 直连参数落盘（开关 + 共享默认 + 每协议专属；env 空保留旧文件/从旧名迁移）
     # ws_cdn：只在显式传入时覆盖（菜单改动走 _set_ws_cdn_proto 直接写文件）
     if [ -n "${_SB_ENV_WS_CDN:-}" ]; then
-        echo "$ws_cdn" > "$SINGBOX_FOLDER_PATH/ws_cdn"
+        if [ -n "$ws_cdn" ]; then
+            echo "$ws_cdn" > "$SINGBOX_FOLDER_PATH/ws_cdn"
+        else
+            rm -f "$SINGBOX_FOLDER_PATH/ws_cdn" 2> /dev/null
+        fi
     fi
     fs_write_or_keep "$SINGBOX_FOLDER_PATH/ws_cdn_cf_host" "${ws_cdn_cf_host:-}" "$SINGBOX_FOLDER_PATH/ws_cdn_host" ""
     fs_write_or_keep "$SINGBOX_FOLDER_PATH/ws_cdn_sni"     "${ws_cdn_sni:-}"     "$SINGBOX_FOLDER_PATH/ws_cdn_sni" ""
@@ -6564,8 +6593,7 @@ show_sub_url() {
     # 订阅 CDN 域名：共享 ws_cdn_cf_host > vmess 专属 > vless 专属 > trojan 专属（固定顺序取第一个非空）
     local cdn_sub_host cdn_sub_pt
     cdn_sub_host="$(ws_cdn_sub_host)"
-    cdn_sub_pt="$(ws_cdn_val ws_cdn_cf_pt)"
-    cdn_sub_pt="$(normalize_cdn_pt "${cdn_sub_pt:-443}" 443)"
+    cdn_sub_pt="$(ws_cdn_sub_port)"
 
     #  ✅ 按预定优先级自动判定订阅域名（不接受 sub_domain 环境变量强制赋值）
     # ✅ 固定 Argo 域名（仅当隧道实际可用时才优先；否则即使配了 agn/agk 也降级，避免 530）
@@ -8626,6 +8654,9 @@ menu_collect_install() {
     # 清掉上一次运行残留的协议勾选：这些变量是 export 的，同一次会话里取消安装再进菜单时，
     # 上一轮选的 hy2/tuic/anytls/socks5 会带着（menu_reload_proto_flags 只判断变量是否存在）
     unset vlrt hypt tupt anypt socks5pt 2> /dev/null
+    # 菜单本次重新询问 subscribe / ws_cdn / nginx_pt：先清掉启动环境里的「显式指定」标记，
+    # 后面按用户本次选择重新置位，否则 write2SingboxFolders 会保留旧文件而忽略菜单选择
+    unset _SB_ENV_NGINX_PT _SB_ENV_SUBSCRIBE _SB_ENV_WS_CDN 2> /dev/null
 
     echo ""
     purple "===== 日志调试 ====="
@@ -8860,8 +8891,11 @@ menu_collect_install() {
             # 各协议的专属 CF 优选域名/SNI 在下方「Argo 隧道配置」之后、开启订阅之前另行填写
         fi
     else
+        export ws_cdn=""
         green "  ↳ WS-CDN 回源: 不启用 (默认)"
     fi
+    # 菜单选择也算「显式指定」：让 write2SingboxFolders 把本次开关落盘（空值=移除旧配置）
+    _SB_ENV_WS_CDN=1
 
     # Socks5 协议：可要可不要
     echo ""
@@ -9194,6 +9228,7 @@ menu_collect_install() {
     # 订阅
     echo ""
     reading "是否开启节点订阅 [y/N]: " _ans
+    _SB_ENV_SUBSCRIBE=1
     if [ "$_ans" = "y" ] || [ "$_ans" = "Y" ]; then
         export subscribe=true
         green "  ↳ 订阅: 开启"
@@ -9203,11 +9238,13 @@ menu_collect_install() {
         else
             export nginx_pt=8080
         fi
+        _SB_ENV_NGINX_PT=1
         green "  ↳ 订阅端口: ${nginx_pt}"
         # 订阅地址域名：由脚本按预定规则自动计算（固定 Argo → WS-CDN 回源域名 → 临时 Argo → http://IP）；
         # 不在此询问用户，安装完成后基于自动判定的域名回显订阅地址
 
     else
+        export subscribe="false"
         green "  ↳ 订阅: 不开启 (默认)"
     fi
 
@@ -9218,6 +9255,7 @@ menu_collect_install() {
         purple "===== 回源 Nginx 端口 ====="
         yellow "  未开启订阅，但 Argo / WS-CDN 回源仍需 nginx 反代"
         export nginx_pt="$(menu_ask_port "回源 Nginx" "$NGINX_DEFAULT_PORT")"
+        _SB_ENV_NGINX_PT=1
         green "  ↳ Nginx 回源端口: ${nginx_pt}"
     fi
 
@@ -9888,7 +9926,7 @@ edit_snis_menu() {
 
 # Argo 隧道修改子菜单（切换固定/临时、取消、切换协议）
 edit_argo_menu() {
-    local _sel _vlvm _argodomain _mode _tmp _d _a
+    local _sel _vlvm _argodomain _mode _tmp _d _a _tpid
     while true; do
         clear
         green "========= [4][4] 节点配置修改 → Argo 隧道修改 ========="
@@ -9951,6 +9989,12 @@ edit_argo_menu() {
                     chmod 600 "$SINGBOX_FOLDER_PATH/sbargotoken" 2> /dev/null || true
                 fi
                 export ARGO_AUTH="$_a" ARGO_DOMAIN="$_d"
+                # 临时隧道是 nohup 起的，不受 argo.service 管理；切固定前先结束旧临时隧道，避免双进程
+                _tpid="$(_argo_pid)"
+                if [ -n "$_tpid" ]; then
+                    kill "$_tpid" 2> /dev/null || true
+                fi
+                rm -f "$LOGS_DIR/argo.pid" 2> /dev/null || true
                 # 关键：token 写在服务单元的 ExecStart 里，必须重建单元，否则重启还是用旧 token
                 if ! rebuild_argo_service "$_a"; then
                     red "❌ Argo 服务单元重建失败：凭据已写入但服务未更新，请检查 systemd/openrc"
@@ -10005,11 +10049,20 @@ edit_argo_menu() {
                 pkill -15 -f "$SINGBOX_FOLDER_PATH/cloudflared" 2> /dev/null
                 # 3) 清理凭据 + 协议清单：argo/vlvm 不清掉的话 need_argo() 仍为真，
                 #    nginx 会继续按「有 argo」生成配置，节点也还会输出 argo 域名
+                #    argoport 也必须删掉：否则看门狗看到 argoport 仍在，会把临时隧道重新拉起来
                 rm -f "$SINGBOX_FOLDER_PATH/tunnel.yml" "$SINGBOX_FOLDER_PATH/tunnel.json" \
                     "$SINGBOX_FOLDER_PATH/sbargotoken" "$SINGBOX_FOLDER_PATH/argo_domain" \
-                    "$SINGBOX_FOLDER_PATH/argo" "$SINGBOX_FOLDER_PATH/vlvm" "$LOGS_DIR/argo.log"
-                rm -f "$SINGBOX_FOLDER_PATH"/argo_*_cf_host "$SINGBOX_FOLDER_PATH"/argo_*_cf_pt 2> /dev/null
+                    "$SINGBOX_FOLDER_PATH/argo" "$SINGBOX_FOLDER_PATH/vlvm" \
+                    "$SINGBOX_FOLDER_PATH/argoport" "$LOGS_DIR/argo.pid" "$LOGS_DIR/argo.log"
+                rm -f "$SINGBOX_FOLDER_PATH"/argo_*_cf_host "$SINGBOX_FOLDER_PATH"/argo_*_cf_pt \
+                    "$SINGBOX_FOLDER_PATH"/argo_*_proto 2> /dev/null
                 unset argo ARGO_DOMAIN ARGO_AUTH
+                # argoport 已删，_eff_argo_pt 回落到默认端口：若沙箱 nginx 已装，同步配置与监听端口
+                # （否则以后重新启用 Argo 时 cloudflared 回源到默认端口而 nginx 仍监听旧端口）
+                if [ -x "$SB_NGINX_BIN" ]; then
+                    setup_nginx_subscribe > /dev/null 2>&1 || true
+                    sb_nginx_running && nginx_restart
+                fi
                 refresh_sb_and_sub
                 green "✅ 取消使用 Argo 隧道操作已完成（服务已停用，协议清单已清理）！"
                 echo ""
@@ -11878,6 +11931,10 @@ delete_socks5_proxy() {
 
     reading "输入要删除的代理编号或标签: " _del_input
     if [[ "$_del_input" =~ ^[0-9]+$ ]]; then
+        # 必须挡掉 0：jq 的 .[-1] 会取到最后一条，输入 0 会静默删掉最后一个代理
+        if [ "$_del_input" -lt 1 ]; then
+            red "无效的编号（必须 ≥ 1）"; menu_pause; return
+        fi
         _tag=$(jq -r --arg idx "$_del_input" '.outbounds | map(select(.type == "socks" or .type == "http")) | .[($idx | tonumber)-1].tag // empty' "$SINGBOX_FOLDER_PATH/sb.json")
         [ -z "$_tag" ] && { red "编号无效！"; menu_pause; return; }
     else
@@ -12155,8 +12212,27 @@ submerge_load() {
     SUBMERGE_SOURCE=""
     SUBMERGE_EXCLUDE=""
     SUBMERGE_AUTO=""
+    # 逐行解析 key=value，绝不 source：机器名允许中文/空格，source 会把
+    # `SUBMERGE_MACHINE=hk node` 当命令执行（丢值 + 以 root 跑任意 shell）
     if [ -s "$SUBMERGE_CONF" ]; then
-        . "$SUBMERGE_CONF" 2> /dev/null || true
+        local _line _k _v
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            _line="${_line%$'\r'}"
+            case "$_line" in '' | '#'*) continue ;; esac
+            case "$_line" in *=*) ;; *) continue ;; esac
+            _k="${_line%%=*}"
+            _v="${_line#*=}"
+            # 兼容手写的成对引号（旧版 source 时引号会被剥掉）
+            case "$_v" in
+                \'*\') _v="${_v#\'}"; _v="${_v%\'}" ;;
+                \"*\") _v="${_v#\"}"; _v="${_v%\"}" ;;
+            esac
+            case "$_k" in
+                SUBMERGE_BASE | SUBMERGE_TOKEN | SUBMERGE_MACHINE | SUBMERGE_SOURCE | SUBMERGE_EXCLUDE | SUBMERGE_AUTO)
+                    printf -v "$_k" '%s' "$_v"
+                    ;;
+            esac
+        done < "$SUBMERGE_CONF"
     fi
     # 老版本配置里可能存着裸域名，这里统一补协议（不立刻改写文件，等下次落盘覆盖）
     SUBMERGE_BASE="$(submerge_norm_base "${SUBMERGE_BASE:-}")"
@@ -12283,7 +12359,9 @@ submerge_auto_report() {
 
 # 写一条配置（不覆盖其它键）
 submerge_conf_set() {
-    local _k="$1" _v="$2" _tmp="$SUBMERGE_CONF.tmp"
+    local _k="$1" _v="${2:-}" _tmp="$SUBMERGE_CONF.tmp"
+    # 去掉 CR/LF，防止值里带换行时向配置文件注入额外行
+    _v="$(printf '%s' "$_v" | tr -d '\r\n')"
     mkdir -p "$SINGBOX_FOLDER_PATH" 2> /dev/null || true
     [ -f "$SUBMERGE_CONF" ] || : > "$SUBMERGE_CONF"
     grep -v "^${_k}=" "$SUBMERGE_CONF" > "$_tmp" 2> /dev/null || : > "$_tmp"
