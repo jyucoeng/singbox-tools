@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================== 作者和版本信息 ==================
-VERSION="3.2.88(2026-11-27)"
+VERSION="3.2.89(2026-12-21)"
 AUTHOR="littleDoraemon"
 # ================== 作者和版本信息 结束 ==============
 
@@ -1210,18 +1210,23 @@ _sb_nginx_arch() {
 # 只做 kill -0 是不够的：机器重启后 pid 会被别的进程复用，此时 nginx_stop 会以 root
 # 身份给一个无关进程发 TERM/KILL（可能是数据库、sshd 之类）。
 _pid_is_sb_nginx() {
-    local pid="${1:-}" _cmd=""
+    local pid="${1:-}" _exe="" _args=""
     [ -n "$pid" ] || return 1
     kill -0 "$pid" 2> /dev/null || return 1
-    if [ -r "/proc/$pid/comm" ]; then
-        _cmd="$(cat "/proc/$pid/comm" 2> /dev/null)"
-    else
-        _cmd="$(ps -p "$pid" -o comm= 2> /dev/null)"
+    if [ -L "/proc/$pid/exe" ]; then
+        _exe="$(readlink "/proc/$pid/exe" 2> /dev/null)"
+        case "$_exe" in
+            "$SB_NGINX_BIN" | "$SB_NGINX_BIN (deleted)") return 0 ;;
+            "") : ;;
+            *) return 1 ;;
+        esac
     fi
-    case "$_cmd" in
-        *nginx*) return 0 ;;
-        *) return 1 ;;
+    # 没有 /proc 时退化：至少要求命令行含本脚本沙箱路径，避免把系统/宝塔 nginx 误认成自己的
+    _args="$(ps -p "$pid" -o args= 2> /dev/null)"
+    case "$_args" in
+        *"$SB_NGINX_DIR"* | *"$SB_NGINX_BIN"*) return 0 ;;
     esac
+    return 1
 }
 
 # 按 /proc/<pid>/comm 精确匹配进程名，输出 pid（每行一个）。
@@ -1594,19 +1599,6 @@ stop() {
 reload() {
     ebegin "Reloading \${RC_SVCNAME} configuration"
     start-stop-daemon --signal HUP --pidfile "\$pidfile"
-    eend \$?
-}
-EOF
-#!/sbin/openrc-run
-# unit-rev: 3
-description="sb nginx service (sandboxed subscribe/argo gateway)"
-command="$SB_NGINX_BIN"
-command_args="-p \"$SB_NGINX_DIR/\" -c conf/nginx.conf"
-pidfile="$SB_NGINX_PID"
-
-reload() {
-    ebegin "Reloading \${RC_SVCNAME} configuration"
-    start-stop-daemon --signal HUP --pidfile "$pidfile"
     eend \$?
 }
 EOF
@@ -4034,31 +4026,36 @@ fi
 
 say() { echo "\$(date '+%F %T') \$*" >> "\$LOG" 2>/dev/null; }
 
-# 定位临时隧道进程：优先 pid 文件（新安装会写 logs/argo.pid），没有就按进程名精确定位。
+# 定位临时隧道进程：优先 pid 文件（新安装会写 logs/argo.pid），没有就按 /proc 精确查找。
 # 不能用 pgrep -f "cloudflared tunnel --url"：管理员任意一条命令行里含这串（例如
-# ssh root@host 'pkill -f "cloudflared tunnel --url"'）都会被误匹配，误判「隧道在跑」。
+# ssh root@host 'pkill -f "cloudflared tunnel --url"'）都会被误匹配，误判「隧道在跑」；
+# 也不依赖 busybox/GNU 语义不一致的 pgrep -x。
 _argo_pid() {
     _p=""
     if [ -s "$LOGS_DIR/argo.pid" ]; then
         _p=\$(tr -dc '0-9' < "$LOGS_DIR/argo.pid" 2>/dev/null)
     fi
-    if [ -n "\$_p" ] && kill -0 "\$_p" 2>/dev/null; then
-        # pid 可能被系统复用给别的进程，/proc 可用时确认一下确实是 cloudflared
-        if [ -r "/proc/\$_p/comm" ] && ! grep -qi cloudflared "/proc/\$_p/comm" 2>/dev/null; then
+    if [ -n "\$_p" ]; then
+        if ! kill -0 "\$_p" 2>/dev/null || [ ! -r "/proc/\$_p/cmdline" ] \\
+            || [ "\$(cat "/proc/\$_p/comm" 2>/dev/null)" != "cloudflared" ]; then
             _p=""
+        else
+            _c=\$(tr '\0' ' ' < "/proc/\$_p/cmdline" 2>/dev/null)
+            case "\$_c" in
+                *"tunnel --url"*) : ;;
+                *) _p="" ;;
+            esac
         fi
-    else
-        _p=""
     fi
-    if [ -z "\$_p" ] && command -v pgrep >/dev/null 2>&1; then
-        for _q in \$(pgrep -x cloudflared 2>/dev/null); do
-            if [ -r "/proc/\$_q/cmdline" ]; then
-                _c=\$(tr '\0' ' ' < "/proc/\$_q/cmdline" 2>/dev/null)
-                case "\$_c" in *"tunnel --url"*) _p="\$_q" ;; *) continue ;; esac
-            else
-                _p="\$_q"
-            fi
-            break
+    if [ -z "\$_p" ]; then
+        for _q in /proc/[0-9]*; do
+            _q=\${_q#/proc/}
+            [ "\$(cat "/proc/\$_q/comm" 2>/dev/null)" = "cloudflared" ] || continue
+            [ -r "/proc/\$_q/cmdline" ] || continue
+            _c=\$(tr '\0' ' ' < "/proc/\$_q/cmdline" 2>/dev/null)
+            case "\$_c" in
+                *"tunnel --url"*) _p="\$_q"; break ;;
+            esac
         done
         [ -n "\$_p" ] && printf '%s\n' "\$_p" > "$LOGS_DIR/argo.pid" 2>/dev/null
     fi
@@ -4122,7 +4119,7 @@ if [ "\$_ngx_managed" = "0" ] && [ -x "\$NGINX_BIN" ]; then
         done
         if [ -n "\$_m" ]; then
             printf '%s\n' "\$_m" > "\$NGINX_PID" 2>/dev/null && chmod 600 "\$NGINX_PID" 2>/dev/null
-            say "nginx: pid 文件丢失但进程在跑（pid=\$_m），已写回 pid 文件"
+            say "nginx: pid 文件丢失但进程在跑（pid=\${_m}），已写回 pid 文件"
         fi
     else
         _pid=\$(cat "\$NGINX_PID" 2>/dev/null | tr -d ' \r\n')
@@ -4156,7 +4153,7 @@ fi
 #      探活只判「有没有 HTTP 响应」（000 才算失败）：关闭订阅时 /sub/<uuid> 是 404、
 #      nginx 抖动是 502，用 200 卡死后会永久不切换，比原缺陷更难查。
 # 另外：抢锁目录 5 分钟自动老化（sb-cmd sub 被 kill 时 rmdir 不执行会永久卡死）；
-# 进程探测走 pid 文件 + pgrep -x（原来的 pgrep -f 会被管理员命令行误匹配，导致漏拉隧道）。
+# 进程探测走 pid 文件 + /proc（原来的 pgrep -f 会被管理员命令行误匹配，导致漏拉隧道）。
 if [ -s "$SINGBOX_FOLDER_PATH/argoport" ] \
     && [ ! -f "$SINGBOX_FOLDER_PATH/tunnel.yml" ] \
     && [ ! -f "$SINGBOX_FOLDER_PATH/sbargotoken" ]; then
@@ -5393,12 +5390,45 @@ EOF
     debug_print green "✅ Argo 服务已成功安装并启动（openrc）"
 }
 
+# 定位临时 Argo 隧道进程（cloudflared tunnel --url）：优先 logs/argo.pid，失效时按 /proc 扫描。
+# 只认 comm=cloudflared 且命令行含 "tunnel --url" 的进程，避免把固定隧道或管理员命令行误认成临时隧道。
+_argo_pid() {
+    local _p="" _q _c
+    if [ -s "$LOGS_DIR/argo.pid" ]; then
+        _p="$(tr -dc '0-9' < "$LOGS_DIR/argo.pid" 2> /dev/null)"
+    fi
+    if [ -n "$_p" ]; then
+        if ! kill -0 "$_p" 2> /dev/null || [ ! -r "/proc/$_p/cmdline" ] \
+            || [ "$(cat "/proc/$_p/comm" 2> /dev/null)" != "cloudflared" ]; then
+            _p=""
+        else
+            _c="$(tr '\0' ' ' < "/proc/$_p/cmdline" 2> /dev/null)"
+            case "$_c" in
+                *"tunnel --url"*) : ;;
+                *) _p="" ;;
+            esac
+        fi
+    fi
+    if [ -z "$_p" ]; then
+        for _q in /proc/[0-9]*; do
+            _q="${_q#/proc/}"
+            [ "$(cat "/proc/$_q/comm" 2> /dev/null)" = "cloudflared" ] || continue
+            [ -r "/proc/$_q/cmdline" ] || continue
+            _c="$(tr '\0' ' ' < "/proc/$_q/cmdline" 2> /dev/null)"
+            case "$_c" in
+                *"tunnel --url"*) _p="$_q"; break ;;
+            esac
+        done
+    fi
+    printf '%s' "$_p"
+}
+
 # 无守护进程启动 Argo
 start_argo_no_daemon() {
     local mode="$1"
     local token="$2"
     local port="$3"
-    local _argo_ha="" _mem_kb=""
+    local _argo_ha="" _mem_kb="" _argo_bg=""
     mkdir -p "$LOGS_DIR" 2> /dev/null
     # 三种隧道模式共用 argo.log，启动前只保留一份上一轮日志（cloudflared 静默退出最常见）
     log_keep_prev "$LOGS_DIR/argo.log"
@@ -5421,6 +5451,7 @@ start_argo_no_daemon() {
             --edge-ip-version auto${_argo_ha} \
             --config "$SINGBOX_FOLDER_PATH/tunnel.yml" run \
             >> "$LOGS_DIR/argo.log" 2>&1 &
+        _argo_bg=$!
     elif [ -n "$token" ]; then
         debug_log "【调试】使用 token 模式，nohup 启动 argo"
         nohup "$SINGBOX_FOLDER_PATH/cloudflared" tunnel \
@@ -5428,6 +5459,7 @@ start_argo_no_daemon() {
             --edge-ip-version auto${_argo_ha} run \
             --token "$token" \
             >> "$LOGS_DIR/argo.log" 2>&1 &
+        _argo_bg=$!
     else
         debug_log "【调试】使用 URL 模式，nohup 启动 argo"
         nohup "$SINGBOX_FOLDER_PATH/cloudflared" tunnel \
@@ -5435,6 +5467,11 @@ start_argo_no_daemon() {
             --edge-ip-version auto \
             --no-autoupdate \
             >> "$LOGS_DIR/argo.log" 2>&1 &
+        _argo_bg=$!
+    fi
+    if [ -n "$_argo_bg" ]; then
+        printf '%s\n' "$_argo_bg" > "$LOGS_DIR/argo.pid" 2> /dev/null
+        chmod 600 "$LOGS_DIR/argo.pid" 2> /dev/null || true
     fi
 }
 
@@ -6290,7 +6327,8 @@ ins() {
             # token 模式下才会有 sbargotoken
             [ "$ARGO_MODE" = "token" ] && { printf '%s\n' "$ARGO_AUTH" > "$SINGBOX_FOLDER_PATH/sbargotoken"; chmod 600 "$SINGBOX_FOLDER_PATH/sbargotoken" 2>/dev/null || true; }
         else
-            # 临时 Argo（trycloudflare）
+            # 临时 Argo（trycloudflare）：清掉上一轮固定隧道残留域名，避免本轮失败时节点仍指向旧域名
+            rm -f "$SINGBOX_FOLDER_PATH/argo_domain" 2> /dev/null || true
             argo_tunnel_type="临时"
             debug_log "【调试】判定为临时 Argo 隧道（未提供 ARGO_DOMAIN/ARGO_AUTH，走 trycloudflare）"
             debug_log "【调试】启动方式：临时隧道，直接后台启动（start_argo_no_daemon temp），模式=${ARGO_MODE}"
@@ -6476,15 +6514,27 @@ update_subscription_file() {
 # Argo 隧道实际可用性：cloudflared 已存在（PATH 或自定义目录 ${SINGBOX_FOLDER_PATH}）且 进程在运行
 # （否则 AGN 域名只是"配置了 Argo"，隧道没连上，走它做订阅会 530）
 argo_tunnel_alive() {
+    local _bin="" _bin_real="" _pid _exe
     if [ -x "$SINGBOX_FOLDER_PATH/cloudflared" ]; then
-        :  # 自定义目录安装（默认 /root/doraemon/cloudflared，不在 PATH）
-    elif command -v cloudflared >/dev/null 2>&1; then
-        :
+        _bin="$SINGBOX_FOLDER_PATH/cloudflared"
+    elif command -v cloudflared > /dev/null 2>&1; then
+        _bin="$(command -v cloudflared 2> /dev/null)"
     else
         return 1
     fi
-    pgrep -f "cloudflared" >/dev/null 2>&1 || return 1
-    return 0
+    [ -n "$_bin" ] || return 1
+    _bin_real="$(readlink -f "$_bin" 2> /dev/null)" || _bin_real=""
+    [ -n "$_bin_real" ] || _bin_real="$_bin"
+    if [ -d /proc ]; then
+        for _pid in /proc/[0-9]*; do
+            _exe="$(readlink "$_pid/exe" 2> /dev/null)" || continue
+            case "$_exe" in
+                "$_bin" | "$_bin (deleted)" | "$_bin_real" | "$_bin_real (deleted)") return 0 ;;
+            esac
+        done
+        return 1
+    fi
+    pgrep -x cloudflared > /dev/null 2>&1
 }
 
 show_sub_url() {
@@ -7422,23 +7472,24 @@ rebuild_argo_service() {
 argorestart() {
     # ===============================
     # systemd 管理：直接 restart，不要手动 pkill（同 sbrestart 原理）
+    # ⚠️ 只有 argo.service 存在时才走 systemctl；临时隧道 / 未启用 Argo 时没有该 unit，
+    #    否则 restart 直接报 Unit not found，临时隧道根本不会被重启。
     # ===============================
-    if has_systemd; then
+    if has_systemd && [ -f /etc/systemd/system/argo.service ]; then
         systemctl restart argo
         return
     fi
 
     # ===============================
-    # openrc 管理
+    # openrc 管理（同上：没有 /etc/init.d/argo 时不能 rc-service restart）
     # ===============================
-    # ===============================
-    if command -v rc-service > /dev/null 2>&1; then
+    if command -v rc-service > /dev/null 2>&1 && [ -f /etc/init.d/argo ]; then
         rc-service argo restart
         return
     fi
 
     # ===============================
-    # 无 init 系统（nohup 启动）
+    # 无服务托管（临时隧道 / nohup 启动）
     # 判断顺序非常重要！
     # ===============================
     pkill -15 -f "$SINGBOX_FOLDER_PATH/cloudflared" 2> /dev/null
@@ -7454,6 +7505,7 @@ argorestart() {
             --edge-ip-version auto${_argo_ha} \
             --config "$SINGBOX_FOLDER_PATH/tunnel.yml" run \
             >> "$LOGS_DIR/argo.log" 2>&1 &
+        printf '%s\n' "$!" > "$LOGS_DIR/argo.pid" 2> /dev/null
         return
     fi
 
@@ -7464,6 +7516,7 @@ argorestart() {
             --edge-ip-version auto${_argo_ha} run \
             --token "$(cat "$SINGBOX_FOLDER_PATH/sbargotoken")" \
             >> "$LOGS_DIR/argo.log" 2>&1 &
+        printf '%s\n' "$!" > "$LOGS_DIR/argo.pid" 2> /dev/null
         return
     fi
 
@@ -7475,6 +7528,7 @@ argorestart() {
             --edge-ip-version auto \
             --no-autoupdate \
             >> "$LOGS_DIR/argo.log" 2>&1 &
+        printf '%s\n' "$!" > "$LOGS_DIR/argo.pid" 2> /dev/null
     fi
 }
 
@@ -8949,6 +9003,8 @@ menu_collect_install() {
         reading "输入编号 (回车默认=2): " _ans
         if [ "$_ans" = "1" ]; then
             green "  ↳ Argo 隧道: 临时隧道"
+            # 选临时隧道就丢掉可能来自环境变量/上一次会话的固定隧道凭据
+            unset ARGO_DOMAIN ARGO_AUTH
         else
             green "  ↳ Argo 隧道: 固定隧道 (默认)"
             reading "  请输入 Argo 域名: " _ans
@@ -9909,6 +9965,7 @@ edit_argo_menu() {
                 ;;
             2)
                 rm -f "$SINGBOX_FOLDER_PATH/tunnel.yml" "$SINGBOX_FOLDER_PATH/tunnel.json" "$SINGBOX_FOLDER_PATH/sbargotoken" "$SINGBOX_FOLDER_PATH/argo_domain"
+                unset ARGO_DOMAIN ARGO_AUTH
                 # 固定隧道是服务托管的：不停服务的话 Restart=always 会把旧的固定隧道拉回来
                 if [ -f /etc/systemd/system/argo.service ] && command -v systemctl > /dev/null 2>&1; then
                     systemctl stop argo > /dev/null 2>&1
@@ -9952,7 +10009,7 @@ edit_argo_menu() {
                     "$SINGBOX_FOLDER_PATH/sbargotoken" "$SINGBOX_FOLDER_PATH/argo_domain" \
                     "$SINGBOX_FOLDER_PATH/argo" "$SINGBOX_FOLDER_PATH/vlvm" "$LOGS_DIR/argo.log"
                 rm -f "$SINGBOX_FOLDER_PATH"/argo_*_cf_host "$SINGBOX_FOLDER_PATH"/argo_*_cf_pt 2> /dev/null
-                unset argo
+                unset argo ARGO_DOMAIN ARGO_AUTH
                 refresh_sb_and_sub
                 green "✅ 取消使用 Argo 隧道操作已完成（服务已停用，协议清单已清理）！"
                 echo ""
@@ -10055,6 +10112,8 @@ _set_argo_proto() {
         export argo="$new"
     else
         rm -f "$SINGBOX_FOLDER_PATH/argo"
+        # 关掉最后一个协议时也要清掉环境变量，否则 need_argo 仍命中旧值、节点继续输出 Argo
+        unset argo
     fi
     for _pp in vmess vless trojan; do
         if printf '%s' "$new" | grep -qw "$_pp"; then
@@ -11752,8 +11811,9 @@ add_socks5_proxy() {
             _port="${_host_port##*:}"
             ;;
     esac
-    if [ -z "$_server" ] || [ -z "$_port" ] || ! [[ "$_port" =~ ^[0-9]+$ ]]; then
-        red "格式错误：缺少 IP 或端口非法（${_host_port}）"; menu_pause; return
+    if [ -z "$_server" ] || [ -z "$_port" ] || ! [[ "$_port" =~ ^[0-9]+$ ]] \
+        || [ "$_port" -lt 1 ] || [ "$_port" -gt 65535 ]; then
+        red "格式错误：缺少 IP 或端口非法（需 1-65535，${_host_port}）"; menu_pause; return
     fi
 
     [[ "$_proto" == "socks" || "$_proto" == "socks5" ]] && _check_proto="socks5" || _check_proto="$_proto"
