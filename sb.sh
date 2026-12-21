@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================== 作者和版本信息 ==================
-VERSION="3.2.95(2026-12-21)"
+VERSION="3.2.96(2026-12-21)"
 AUTHOR="littleDoraemon"
 # ================== 作者和版本信息 结束 ==============
 
@@ -1351,7 +1351,7 @@ _sb_nginx_master_pids() {
         [ -n "$pid" ] || continue
         exe="$(readlink "/proc/${pid}/exe" 2> /dev/null)" || continue
         case "$exe" in
-            "$SB_NGINX_BIN"*) ;;
+            "$SB_NGINX_BIN" | "$SB_NGINX_BIN (deleted)") ;;
             *) continue ;;
         esac
         cmd="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2> /dev/null)"
@@ -2001,11 +2001,21 @@ _save_iptables_rules() {
     local os_name=""
     [ -f /etc/os-release ] && os_name=$(awk -F= '/^NAME/{print $2}' /etc/os-release 2>/dev/null)
     mkdir -p /etc/iptables 2>/dev/null
+    # 先写临时文件再原子替换：iptables-save 失败时不能把已保存的规则截成空文件
+    local _tmp="/etc/iptables/.rules.tmp.$$"
     if command -v iptables-save > /dev/null 2>&1; then
-        iptables-save > /etc/iptables/rules.v4 2>/dev/null
+        if iptables-save > "$_tmp" 2>/dev/null && [ -s "$_tmp" ]; then
+            mv -f "$_tmp" /etc/iptables/rules.v4 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+        else
+            rm -f "$_tmp" 2>/dev/null
+        fi
     fi
     if command -v ip6tables-save > /dev/null 2>&1; then
-        ip6tables-save > /etc/iptables/rules.v6 2>/dev/null
+        if ip6tables-save > "$_tmp" 2>/dev/null && [ -s "$_tmp" ]; then
+            mv -f "$_tmp" /etc/iptables/rules.v6 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+        else
+            rm -f "$_tmp" 2>/dev/null
+        fi
     fi
     if [[ "$os_name" == *"Debian"* || "$os_name" == *"Ubuntu"* ]]; then
         command -v netfilter-persistent > /dev/null 2>&1 && netfilter-persistent save 2>/dev/null
@@ -3509,7 +3519,13 @@ installsb() {
     # ⚠️ 日志级别默认 warn：info 会给每条连接写 2 行（inbound/outbound）、每次 DNS 解析
     #    再写 N 行，小内存机器上既费 CPU 又费 768MB 的盘。排查连接问题时临时切回 info：
     #    jq '.log.level="info"' /root/doraemon/sb.json > /tmp/sb.json && mv /tmp/sb.json /root/doraemon/sb.json && sb res
-    jq -n --arg logfile "$LOGS_DIR/singbox.log" '{log: {disabled: false, level: "warn", timestamp: true, output: $logfile}, inbounds: []}' > "$sbj"
+    # 原子写入初始 sb.json：jq/落盘失败时保留旧配置，不把线上配置截空
+    if ! jq -n --arg logfile "$LOGS_DIR/singbox.log" '{log: {disabled: false, level: "warn", timestamp: true, output: $logfile}, inbounds: []}' > "$tmpj" \
+        || ! sbj_save "$tmpj"; then
+        rm -f "$tmpj" 2> /dev/null
+        red "❌ 生成 sb.json 失败，已保留原配置"
+        return 1
+    fi
 
     # 添加tuic协议
     if [ -n "$tup" ]; then
@@ -3533,7 +3549,7 @@ installsb() {
                 users: [{uuid: $uuid, password: $uuid}],
                 congestion_control: "bbr",
                 tls: {enabled: true, alpn: ["h3"], certificate_path: $cert, key_path: $key}
-            }]' "$sbj" > "$tmpj" && sbj_save "$tmpj"
+            }]' "$sbj" > "$tmpj" && sbj_save "$tmpj" || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" 2> /dev/null; return 1; }
     fi
 
     # 添加hy2协议
@@ -3555,7 +3571,7 @@ installsb() {
                 listen_port: ($port | tonumber),
                 users: [{password: $uuid}],
                 tls: {enabled: true, alpn: ["h3"], certificate_path: $cert, key_path: $key}
-            }]' "$sbj" > "$tmpj" && sbj_save "$tmpj"
+            }]' "$sbj" > "$tmpj" && sbj_save "$tmpj" || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" 2> /dev/null; return 1; }
     fi
 
     # 添加trojan协议
@@ -3576,7 +3592,7 @@ installsb() {
                 listen_port: ($port | tonumber),
                 users: [{password: $uuid}],
                 transport: {type: "ws", path: "/\($uuid)-tr"}
-            }]' "$sbj" > "$tmpj" && sbj_save "$tmpj"
+            }]' "$sbj" > "$tmpj" && sbj_save "$tmpj" || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" 2> /dev/null; return 1; }
     fi
 
     # 添加vmess协议
@@ -3597,7 +3613,7 @@ installsb() {
                 listen_port: ($port | tonumber),
                 users: [{uuid: $uuid, alterId: 0}],
                 transport: {type: "ws", path: "/\($uuid)-vm"}
-            }]' "$sbj" > "$tmpj" && sbj_save "$tmpj"
+            }]' "$sbj" > "$tmpj" && sbj_save "$tmpj" || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" 2> /dev/null; return 1; }
     fi
 
     # 添加vless-ws协议（Argo 本地使用）
@@ -3638,7 +3654,7 @@ installsb() {
                 listen_port: ($port | tonumber),
                 users: [{uuid: $uuid}],
                 transport: {type: "ws", path: "/\($uuid)-vl"}
-            }]' "$sbj" > "$tmpj" && sbj_save "$tmpj"
+            }]' "$sbj" > "$tmpj" && sbj_save "$tmpj" || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" 2> /dev/null; return 1; }
     fi
 
     # ---------- Vmess/Vless/Trojan WS-CDN 回源：独立 CDN inbound（经 CDN 反代到 nginx，不复用 Argo inbound） ----------
@@ -3663,17 +3679,17 @@ installsb() {
                 jq --arg port "$_cdp_port" --arg uuid "$uuid" '
                     .inbounds += [{type:"vmess", tag:"vmess-ws-cdn-sb", listen:"::",
                       listen_port:($port|tonumber), users:[{uuid:$uuid, alterId:0}],
-                      transport:{type:"ws", path:"/\($uuid)-vm-cdn"}}]' "$sbj" > "$tmpj" && sbj_save "$tmpj" ;;
+                      transport:{type:"ws", path:"/\($uuid)-vm-cdn"}}]' "$sbj" > "$tmpj" && sbj_save "$tmpj" || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" 2> /dev/null; return 1; } ;;
             vless)
                 jq --arg port "$_cdp_port" --arg uuid "$uuid" '
                     .inbounds += [{type:"vless", tag:"vless-ws-cdn-sb", listen:"::",
                       listen_port:($port|tonumber), users:[{uuid:$uuid}],
-                      transport:{type:"ws", path:"/\($uuid)-vl-cdn"}}]' "$sbj" > "$tmpj" && sbj_save "$tmpj" ;;
+                      transport:{type:"ws", path:"/\($uuid)-vl-cdn"}}]' "$sbj" > "$tmpj" && sbj_save "$tmpj" || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" 2> /dev/null; return 1; } ;;
             trojan)
                 jq --arg port "$_cdp_port" --arg uuid "$uuid" '
                     .inbounds += [{type:"trojan", tag:"trojan-ws-cdn-sb", listen:"::",
                       listen_port:($port|tonumber), users:[{password:$uuid}],
-                      transport:{type:"ws", path:"/\($uuid)-tr-cdn"}}]' "$sbj" > "$tmpj" && sbj_save "$tmpj" ;;
+                      transport:{type:"ws", path:"/\($uuid)-tr-cdn"}}]' "$sbj" > "$tmpj" && sbj_save "$tmpj" || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" 2> /dev/null; return 1; } ;;
         esac
         yellow "${_cdp}-WS-CDN回源端口(本地, 自动随机)：$_cdp_port"
     done
@@ -3718,7 +3734,7 @@ installsb() {
                         short_id: [$sid]
                     }
                 }
-            }]' "$sbj" > "$tmpj" && sbj_save "$tmpj"
+            }]' "$sbj" > "$tmpj" && sbj_save "$tmpj" || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" 2> /dev/null; return 1; }
     fi
 
     # 添加anytls协议
@@ -3756,7 +3772,7 @@ installsb() {
                 listen_port: ($port | tonumber),
                 users: [{password: $uuid}],
                 tls: {enabled: true, server_name: $sni, certificate_path: $cert, key_path: $key}
-            }]' "$sbj" > "$tmpj" && sbj_save "$tmpj"
+            }]' "$sbj" > "$tmpj" && sbj_save "$tmpj" || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" 2> /dev/null; return 1; }
     fi
 
     # 添加 socks5 协议
@@ -3797,7 +3813,7 @@ installsb() {
                 type: "socks", tag: "socks5-sb",  listen: "::",
                 listen_port: ($port | tonumber),
                 users: [{username: $user, password: $pass}]
-            }]' "$sbj" > "$tmpj" && sbj_save "$tmpj"
+            }]' "$sbj" > "$tmpj" && sbj_save "$tmpj" || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" 2> /dev/null; return 1; }
     fi
 
     rm -f "$tmpj" 2> /dev/null || true
@@ -4925,6 +4941,8 @@ setup_nginx_subscribe() {
             _had_conf=1
         else
             _conf_bak=""
+            red "❌ 备份现有 Nginx 配置失败，已中止（避免覆盖可用配置）"
+            return 1
         fi
     fi
 
@@ -5307,11 +5325,12 @@ sb_nginx_kill_orphan() {
         [ -n "$pid" ] || continue
         exe="$(readlink "/proc/${pid}/exe" 2> /dev/null)" || continue
         case "$exe" in
-            "$SB_NGINX_BIN"*) ;;
+            "$SB_NGINX_BIN" | "$SB_NGINX_BIN (deleted)") ;;
             *) continue ;;
         esac
-        # 受管实例（pid 文件正指向它）交给 nginx_stop 处理，这里不动
-        if [ -n "$_managed" ] && [ "$pid" = "$_managed" ]; then
+        # 受管实例（pid 文件正指向它）及其 worker 交给 nginx_stop/服务管理器处理，这里不动
+        if [ -n "$_managed" ] \
+            && { [ "$pid" = "$_managed" ] || [ "$(_pid_ppid "$pid" 2> /dev/null)" = "$_managed" ]; }; then
             continue
         fi
         hit="${hit} ${pid}"
@@ -6937,36 +6956,43 @@ update_subscription_file() {
 
     mkdir -p /var/www/singbox
     local out="/var/www/singbox/sub.txt"
+    local tmp="${out}.tmp.$$"
 
-    # ✅ 优先用 openssl（更通用）
+    # 优先用 openssl（更通用）；失败必须继续尝试 base64，不能直接返回失败
     if command -v openssl > /dev/null 2>&1; then
-        if openssl base64 -A -in "$SINGBOX_FOLDER_PATH/jh.txt" > "$out" 2> /dev/null; then
+        if openssl base64 -A -in "$SINGBOX_FOLDER_PATH/jh.txt" > "$tmp" 2> /dev/null \
+            && [ -s "$tmp" ] && mv -f "$tmp" "$out" 2> /dev/null; then
+            chmod 644 "$out" 2> /dev/null || true
             purple "✅ sub.txt 生成成功：$out"
             return 0
-        else
-            red "❌ sub.txt 生成失败（openssl base64）"
-            return 1
         fi
+        rm -f "$tmp" 2> /dev/null || true
     fi
 
     # ✅ fallback：base64（兼容 busybox 与 GNU）
     if command -v base64 > /dev/null 2>&1; then
-        if base64 -w 0 "$SINGBOX_FOLDER_PATH/jh.txt" 2> /dev/null > "$out"; then
+        if base64 -w 0 "$SINGBOX_FOLDER_PATH/jh.txt" 2> /dev/null > "$tmp" \
+            && [ -s "$tmp" ] && mv -f "$tmp" "$out" 2> /dev/null; then
+            chmod 644 "$out" 2> /dev/null || true
             purple "✅  sub.txt 生成成功：$out"
             return 0
         fi
+        rm -f "$tmp" 2> /dev/null || true
 
         # busybox base64 没有 -w 参数
-        if base64 "$SINGBOX_FOLDER_PATH/jh.txt" 2> /dev/null | tr -d '\n' > "$out"; then
+        if base64 "$SINGBOX_FOLDER_PATH/jh.txt" 2> /dev/null | tr -d '\n' > "$tmp" \
+            && [ -s "$tmp" ] && mv -f "$tmp" "$out" 2> /dev/null; then
+            chmod 644 "$out" 2> /dev/null || true
             purple "✅  sub.txt 生成成功：$out"
             return 0
-        else
-            red "❌ sub.txt 生成失败（base64）"
-            return 1
         fi
+        rm -f "$tmp" 2> /dev/null || true
+        red "❌ sub.txt 生成失败（base64）"
+        return 1
     fi
 
-    red "❌ sub.txt 生成失败：系统缺少 openssl/base64"
+    rm -f "$tmp" 2> /dev/null || true
+    red "❌ sub.txt 生成失败：系统缺少 openssl/base64 或编码失败"
     return 1
 }
 
@@ -7924,7 +7950,7 @@ sbrestart() {
         #      "default outbound not found" —— 然后被 supervise 拉成崩溃循环）
         if command -v jq > /dev/null 2>&1; then
             _missing="$(jq -r '
-                (.outbounds // [] | map(.tag)) as $tags
+                (((.outbounds // []) + (.endpoints // [])) | map(.tag)) as $tags
                 | [
                     (.route.final // empty | select(. as $f | ($tags | index($f)) == null) | "route.final=" + .),
                     ((.route.rules // [])[] | select(.outbound != null) | .outbound
@@ -8791,49 +8817,36 @@ check_port_conflicts_or_exit() {
 
         # 判定一条 ss 记录属于：OWN（本脚本栈）/ FOREIGN（别的进程）/ UNKNOWN（无法识别）
         _p_listener_kind() {
-            local line="$1" pid comm cmdline
+            local line="$1" pid="" comm="" cmdline="" _exe_path="" sbn_pid=""
             [ -z "$line" ] && { echo UNKNOWN; return; }
-            # 通道1：ss -p 已解析出的进程名（sing-box/cloudflared 仍可按名命中）
-            if printf '%s' "$line" | grep -qE 'sing-box|cloudflared'; then
-                echo OWN; return
-            fi
+            # 从 ss 行提取 pid（iproute2 格式 users:(("name",pid=N,fd=M))）
+            pid="$(printf '%s' "$line" | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -n1)"
             # 沙箱 nginx：按 pid 文件归属判定（nginx 按 comm 会误命中宝塔/系统 nginx）
-            if [ -s "$SB_NGINX_PID" ]; then
-                local sbn_pid
+            if [ -n "$pid" ] && [ -s "$SB_NGINX_PID" ]; then
                 sbn_pid="$(cat "$SB_NGINX_PID" 2> /dev/null | tr -d ' \r\n')"
-                if [ -n "$sbn_pid" ] && printf '%s' "$line" | grep -q "pid=$sbn_pid,"; then
+                if [ -n "$sbn_pid" ] && [ "$pid" = "$sbn_pid" ]; then
                     echo OWN; return
                 fi
             fi
-            # 从 ss 行提取 pid（iproute2 格式 users:(("name",pid=N,fd=M))）
-            pid="$(printf '%s' "$line" | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -n1)"
             [ -z "$pid" ] && { echo UNKNOWN; return; }
-            # 通道2：pid 属于本脚本栈
+            # 通道1：pid 属于本脚本栈（own_pids 按完整安装路径匹配，兼容 OpenRC/shell 包装进程）
             if printf '%s\n' "$own_pids" | grep -qx "$pid"; then
                 echo OWN; return
             fi
-            # 通道2.5：pid 的可执行文件就是本脚本自己的沙箱 nginx
-            #   pid 文件丢失后 master 变孤儿，pgrep 白名单与 pid 文件都认不出它，
-            #   安装前的端口占用体检就会把它当"外部进程"报警（用户会以为被人占了）。
-            #   这里按 /proc/<pid>/exe 的真实路径判断：只认 $SB_NGINX_BIN 开头，
-            #   宝塔/系统 nginx（/usr/sbin/nginx）绝不会命中；rep 的清理阶段会把它杀掉。
-            if [ -x "$SB_NGINX_BIN" ]; then
-                local _exe_path
-                _exe_path="$(readlink "/proc/$pid/exe" 2> /dev/null)"
-                case "$_exe_path" in
-                    "$SB_NGINX_BIN"*) echo OWN; return ;;
-                esac
-            fi
-            # 通道3：该 pid 是 sh/nohup/singbox 等包装进程，从 /proc 还原真实命令
-            if [ -r "/proc/$pid/comm" ]; then
-                comm="$(tr -d '\000' < "/proc/$pid/comm" 2>/dev/null)"
-                cmdline="$(tr '\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null)"
-                case "$comm" in
-                    sing-box|singbox|cloudflared)
-                        echo OWN; return ;;
-                esac
+            # 通道2：exe 真实路径位于本脚本安装目录（兼容旧路径 /root/agsb）；
+            # 别的 sing-box / cloudflared（如 /usr/bin/sing-box）不能仅凭进程名算作本栈
+            _exe_path="$(readlink "/proc/$pid/exe" 2> /dev/null)"
+            case "$_exe_path" in
+                "$SINGBOX_FOLDER_PATH/"* | "$OLD_SINGBOX_FOLDER/"*)
+                    echo OWN; return ;;
+            esac
+            # 通道3：包装进程（sh/nohup/supervise-daemon 等）的 cmdline 指向本脚本目录下的二进制
+            if [ -r "/proc/$pid/cmdline" ]; then
+                cmdline="$(tr '\000' ' ' < "/proc/$pid/cmdline" 2> /dev/null)"
                 case "$cmdline" in
-                    *sing-box*|*cloudflared*)
+                    *"$SINGBOX_FOLDER_PATH/sing-box"* | *"$SINGBOX_FOLDER_PATH/cloudflared"* \
+                    | *"$OLD_SINGBOX_FOLDER/sing-box"* | *"$OLD_SINGBOX_FOLDER/cloudflared"* \
+                    | *"$SB_NGINX_BIN"*)
                         echo OWN; return ;;
                 esac
             fi
@@ -9030,8 +9043,7 @@ capture_stop_reason() {
         _diff=$((_now - _last))
         [ "$_diff" -lt 300 ] && return 0
     fi
-    date +%s > "$_dedup" 2>/dev/null
-    if [ -n "$reason" ] || [ -n "$oom_info" ] || [ -n "$log_err" ] || [ -n "$unit_state" ]; then
+    if [ -n "$reason" ] || [ -n "$oom_info" ] || [ -n "$log_err" ] || [ -n "$unit_state" ] || [ -n "$disk_warn" ]; then
         {
             echo "========================================"
             echo "检测时间: $ts | 服务: $svc (unit: $_unit)"
@@ -9045,6 +9057,8 @@ capture_stop_reason() {
             [ -n "$log_err" ]  && echo "--- 应用日志 ---" && echo "$log_err"
             echo ""
         } >> "$stop_log" 2>/dev/null
+        # 只有真正写入后才记去重时间，否则空刷新会把后面真实的崩溃记录吞掉
+        date +%s > "$_dedup" 2>/dev/null
 
         [ "$quiet" != "quiet" ] && yellow "⚠️ 已记录 $svc 停止原因 → $stop_log"
     fi
@@ -12937,7 +12951,7 @@ delete_rule_menu() {
     if [ -z "$_tag" ] || [ "$_tag" = "null" ]; then
         red "无效的选择"; menu_pause; return
     fi
-    jq --arg tag "$_tag" '
+    if ! jq --arg tag "$_tag" '
         . as $doc
         | ($doc.route.rules // []) as $R
         | ($R | map(select(.action == "sniff"))) as $sniff
@@ -12946,9 +12960,19 @@ delete_rule_menu() {
         | $doc
         | .route.rules = $sniff + ([$splits[] | if .rule_set != null then .rule_set -= [$tag] | select((.rule_set | length) > 0) else . end]
             | sort_by(if .rule_set != null then 0 elif .inbound != null then 1 else 2 end)) + $resolve
-    ' "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"
+    ' "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
+        || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
+        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+        red "❌ 写入 sb.json 失败，规则集 '${_tag}' 未禁用"
+        menu_pause
+        return
+    fi
     rt_remove_unused_rule_sets
-    sbrestart
+    if ! sbrestart; then
+        red "❌ 配置已更新，但服务重启失败，请查看上方提示/日志"
+        menu_pause
+        return
+    fi
     green "规则集 '${_tag}' 已禁用。"
     menu_pause
 }
@@ -13138,24 +13162,32 @@ delete_socks5_proxy() {
         fi
     fi
 
-    # 先把 route.final 从该出站摘掉，再删出站（顺序反了会留下悬空引用）
-    if [ -n "$_used_final" ]; then
-        jq '.route.final = "direct"' "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"
-    fi
-    jq --arg tag "$_tag" 'del(.outbounds[] | select(.tag == $tag))' "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"
-    # 同步删除引用该出站的分流规则
-    jq --arg tag "$_tag" '
+    # 原子完成：route.final 复位（若指向该出站）+ 删除出站 + 清理引用该出站的分流规则，
+    # 任一步失败都不落盘，避免留下悬空引用或被部分修改的配置
+    if ! jq --arg tag "$_tag" '
         . as $doc
         | ($doc.route.rules // []) as $R
         | ($R | map(select(.action == "sniff"))) as $sniff
         | ($R | map(select(.action == "resolve"))) as $resolve
         | ($R | map(select(.action != "sniff" and .action != "resolve"))) as $splits
         | $doc
+        | (if ($doc.route.final // "") == $tag then .route.final = "direct" else . end)
+        | .outbounds = [.outbounds[]? | select(.tag != $tag)]
         | .route.rules = $sniff + ([$splits[] | select(.outbound != $tag)]
             | sort_by(if .rule_set != null then 0 elif .inbound != null then 1 else 2 end)) + $resolve
-    ' "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp2" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp2"
+    ' "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
+        || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
+        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+        red "❌ 写入 sb.json 失败，代理出站未删除"
+        menu_pause
+        return
+    fi
     rt_remove_unused_rule_sets
-    sbrestart
+    if ! sbrestart; then
+        red "❌ 配置已更新，但服务重启失败，请查看上方提示/日志"
+        menu_pause
+        return
+    fi
     green "$_tag 代理出站已删除。"
     menu_pause
 }
@@ -13491,15 +13523,22 @@ submerge_load() {
 # 自动上报开关：环境变量 REPORT_FLAG 优先，其次配置文件里的 SUBMERGE_AUTO
 # 默认 0 = 不上报；只有 1/true/yes/on 才算开启
 submerge_auto_flag() {
+    local _f=""
     if [ -n "${REPORT_FLAG:-}" ]; then
-        printf '%s' "$REPORT_FLAG"
+        _f="$REPORT_FLAG"
     elif [ -n "${SUBMERGE_AUTO:-}" ]; then
-        printf '%s' "$SUBMERGE_AUTO"
+        _f="$SUBMERGE_AUTO"
     elif [ -s "$SUBMERGE_CONF" ]; then
-        sed -n 's/^SUBMERGE_AUTO=//p' "$SUBMERGE_CONF" 2> /dev/null | tail -n1 | tr -d '\r'
+        _f="$(sed -n 's/^SUBMERGE_AUTO=//p' "$SUBMERGE_CONF" 2> /dev/null | tail -n1 | tr -d '\r')"
     else
-        printf '0'
+        _f="0"
     fi
+    # 兼容手写成对引号的配置值（与 submerge_load 同一口径）
+    case "$_f" in
+        \'*\') _f="${_f#\'}"; _f="${_f%\'}" ;;
+        \"*\") _f="${_f#\"}"; _f="${_f%\"}" ;;
+    esac
+    printf '%s' "$_f"
 }
 
 submerge_auto_enabled() {
@@ -13607,7 +13646,9 @@ submerge_kind_of() {
     # 形态标记只认 path 参数：早先对整条 URL 做 *-tr* 匹配，
     # 用户把 SNI/host 填成 xxx-tr.example.com 时会被误判成 trojan-argo。
     _path="$(printf '%s' "${_l%%#*}" | sed -n 's/.*[?&]path=\([^&#]*\).*/\1/p')"
-    [ -n "$_path" ] || _path="${_l%%#*}"
+    if [ -z "$_path" ]; then
+        printf '%s' "$_scheme"; return 0
+    fi
     case "$_path" in
         *-vl-cdn* | *-tr-cdn*) printf '%s' "$_scheme-cdn"; return 0 ;;
         *-vl*) printf '%s' "vless-argo"; return 0 ;;
@@ -13663,14 +13704,12 @@ submerge_kind_counts() {
 submerge_filter_nodes() {
     local _f="$1" _ex="$2" _line _kind
     [ -s "$_f" ] || return 1
-    if [ -z "$_ex" ]; then
-        cat "$_f"
-        return 0
-    fi
     while IFS= read -r _line; do
         [ -n "$_line" ] || continue
-        _kind="$(submerge_kind_of "$_line")"
-        submerge_kind_excluded "$_kind" "$_ex" && continue
+        if [ -n "$_ex" ]; then
+            _kind="$(submerge_kind_of "$_line")"
+            submerge_kind_excluded "$_kind" "$_ex" && continue
+        fi
         printf '%s\n' "$_line"
     done < "$_f"
 }
