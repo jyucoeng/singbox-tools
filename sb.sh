@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================== 作者和版本信息 ==================
-VERSION="3.2.103(2026-12-22)"
+VERSION="3.2.104(2026-12-22)"
 AUTHOR="littleDoraemon"
 # ================== 作者和版本信息 结束 ==============
 
@@ -45,6 +45,19 @@ OLD_SINGBOX_FOLDER="/root/agsb" # 旧路径，用于兼容和清理
 LOGS_DIR="$SINGBOX_FOLDER_PATH/logs" # 统一日志目录（所有脚本日志集中于此）
 INSTALL_LOG="$LOGS_DIR/install.log" # 脚本安装日志（仅保留最近一次安装）
 # ================== 文件夹路径配置 结束 ==================
+
+# 创建 root 私有临时文件：优先 mktemp 到系统临时目录，失败再退到 root-only 安装目录；
+# 绝不在 mktemp 失败时回退到 /tmp 可预测文件名（root 重定向会跟随本地用户预置的符号链接）
+_sb_mktemp_file() {
+    local _prefix="${1:-sb}" _f=""
+    _f="$(mktemp "${TMPDIR:-/tmp}/${_prefix}.XXXXXX" 2> /dev/null)" || _f=""
+    if [ -z "$_f" ]; then
+        mkdir -p "$SINGBOX_FOLDER_PATH" 2> /dev/null || true
+        _f="$(mktemp "$SINGBOX_FOLDER_PATH/.${_prefix}.XXXXXX" 2> /dev/null)" || _f=""
+    fi
+    [ -n "$_f" ] || return 1
+    printf '%s' "$_f"
+}
 
 # ================== 安装命令快照（「安装命令路径」用） ==================
 # ⚠️ 必须在下面各参数赋默认值之前采集：晚于此点，hy_sni / nginx_pt / subscribe 等
@@ -435,21 +448,19 @@ need_argo() {
 # 命令参数转小写，供顶层 guard 大小写不敏感比对
 _cmd0="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
 
-# argo 合法性校验：仅安装/覆盖安装(ins/rep)时拦截“外界传入”的非法值；
+# argo / ws_cdn 合法性校验：仅安装/覆盖安装(ins/rep)时拦截“外界传入”的非法值；
 # 已落盘配置（vlvm 文件）依然认可，维护命令(list/node/sub/res/del/logs 等)与菜单不校验、不受影响
 if [ "$_cmd0" = "ins" ] || [ "$_cmd0" = "rep" ]; then
-    if [ -n "$argo" ]; then
-        for _awk in ${argo//,/ }; do
-            case "$_awk" in
-                vmess|vless|trojan) : ;;
-                *)
-                    echo "❌ argo 参数非法：${argo}"
-                    echo "   argo 支持取值（可多选，逗号分隔）：vmess / vless / trojan，或留空=不启用 Argo"
-                    echo "   （旧值 vmpt/trpt/vlpt 已废弃，外界传入也不再支持）"
-                    exit 1
-                    ;;
-            esac
-        done
+    if [ -n "$argo" ] && ! [[ "$argo" =~ ^(vmess|vless|trojan)(,(vmess|vless|trojan))*$ ]]; then
+        echo "❌ argo 参数非法：${argo}"
+        echo "   argo 支持取值（可多选，逗号分隔）：vmess / vless / trojan，或留空=不启用 Argo"
+        echo "   （旧值 vmpt/trpt/vlpt 已废弃，外界传入也不再支持）"
+        exit 1
+    fi
+    if [ -n "$ws_cdn" ] && ! [[ "$ws_cdn" =~ ^(vmess|vless|trojan)(,(vmess|vless|trojan))*$ ]]; then
+        echo "❌ ws_cdn 参数非法：${ws_cdn}"
+        echo "   ws_cdn 支持取值（可多选，逗号分隔）：vmess / vless / trojan，或留空=不启用"
+        exit 1
     fi
 fi
 
@@ -2218,29 +2229,33 @@ flush_singbox_iptables_rules() {
 
 # 保存 iptables/ip6tables 规则（跨重启持久化）
 _save_iptables_rules() {
-    local os_name=""
+    local os_name="" _fail=0
     [ -f /etc/os-release ] && os_name=$(awk -F= '/^NAME/{print $2}' /etc/os-release 2>/dev/null)
-    mkdir -p /etc/iptables 2>/dev/null
+    mkdir -p /etc/iptables 2>/dev/null || _fail=1
     # 先写临时文件再原子替换：iptables-save 失败时不能把已保存的规则截成空文件
     local _tmp="/etc/iptables/.rules.tmp.$$"
     if command -v iptables-save > /dev/null 2>&1; then
         if iptables-save > "$_tmp" 2>/dev/null && [ -s "$_tmp" ]; then
-            mv -f "$_tmp" /etc/iptables/rules.v4 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+            mv -f "$_tmp" /etc/iptables/rules.v4 2>/dev/null || { rm -f "$_tmp" 2>/dev/null; _fail=1; }
         else
             rm -f "$_tmp" 2>/dev/null
+            _fail=1
         fi
     fi
     if command -v ip6tables-save > /dev/null 2>&1; then
         if ip6tables-save > "$_tmp" 2>/dev/null && [ -s "$_tmp" ]; then
-            mv -f "$_tmp" /etc/iptables/rules.v6 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+            mv -f "$_tmp" /etc/iptables/rules.v6 2>/dev/null || { rm -f "$_tmp" 2>/dev/null; _fail=1; }
         else
             rm -f "$_tmp" 2>/dev/null
+            _fail=1
         fi
     fi
     if [[ "$os_name" == *"Debian"* || "$os_name" == *"Ubuntu"* ]]; then
-        command -v netfilter-persistent > /dev/null 2>&1 && netfilter-persistent save 2>/dev/null
+        if command -v netfilter-persistent > /dev/null 2>&1; then
+            netfilter-persistent save > /dev/null 2>&1 || _fail=1
+        fi
     fi
-    return 0
+    return "$_fail"
 }
 
 # 为所有 sing-box 协议端口添加 iptables ACCEPT 规则（通过 --comment 标记识别）
@@ -2336,7 +2351,7 @@ apply_singbox_iptables_rules() {
         fi
     fi
 
-    if $_has_rule; then _save_iptables_rules; fi
+    if $_has_rule; then _save_iptables_rules || _fail=1; fi
     [ "$_fail" = "0" ] || return 1
     return 0
 }
@@ -2345,12 +2360,13 @@ apply_singbox_iptables_rules() {
 # 端口修改/协议变更/白名单开关等场景都走这里，避免规则重复堆积或旧规则残留
 refresh_firewall_rules() {
     flush_singbox_iptables_rules
-    local _sb_rc=0 _wl_rc=0
+    local _sb_rc=0 _wl_rc=0 _save_rc=0
     apply_singbox_iptables_rules || _sb_rc=$?
     apply_socks5_whitelist || _wl_rc=$?
-    _save_iptables_rules
+    _save_iptables_rules || _save_rc=$?
     [ "$_sb_rc" -eq 0 ] || return "$_sb_rc"
-    return "$_wl_rc"
+    [ "$_wl_rc" -eq 0 ] || return "$_wl_rc"
+    return "$_save_rc"
 }
 
 # 工具函数：校验 IP/CIDR（IPv4 逐段校验 + 掩码范围；IPv6 宽松校验 + 掩码范围）用于 socks5 白名单
@@ -2455,6 +2471,9 @@ apply_socks5_whitelist() {
                 else
                     _acc_fail=1
                 fi
+            else
+                red "❗ 缺少 ip6tables，无法放行 IPv6 白名单项：${ip}"
+                _acc_fail=1
             fi
         else
             # IPv4 → iptables
@@ -2464,6 +2483,9 @@ apply_socks5_whitelist() {
                 else
                     _acc_fail=1
                 fi
+            else
+                red "❗ 缺少 iptables，无法放行 IPv4 白名单项：${ip}"
+                _acc_fail=1
             fi
         fi
     done
@@ -2475,7 +2497,9 @@ apply_socks5_whitelist() {
         return 1
     fi
 
-    # 有白名单 ACCEPT 规则才添加默认 DROP（拦截其余所有 IP）；DROP 写失败不能报成功
+    # 有白名单 ACCEPT 规则才添加默认 DROP（拦截其余所有 IP）；DROP 写失败不能报成功。
+    # sing-box socks5 入站监听 "::"，IPv4/IPv6 两个族都必须有拦截规则，缺任一家族的命令都按失败处理，
+    # 不能只放行 IPv4 白名单却让 IPv6 客户端绕过。
     if $_has_rule; then
         local _drop_ok=0 _drop_fail=0
         if command -v iptables > /dev/null 2>&1; then
@@ -2484,6 +2508,8 @@ apply_socks5_whitelist() {
             else
                 _drop_fail=1
             fi
+        else
+            _drop_fail=1
         fi
         if command -v ip6tables > /dev/null 2>&1; then
             if ip6tables -A INPUT -p tcp --dport "$port_socks5" -j DROP -m comment --comment "$IPTABLES_COMMENT_SOCKS5" 2>/dev/null; then
@@ -2491,12 +2517,18 @@ apply_socks5_whitelist() {
             else
                 _drop_fail=1
             fi
+        else
+            _drop_fail=1
         fi
         if [ "$_drop_ok" = "1" ] && [ "$_drop_fail" = "0" ]; then
-            _save_iptables_rules
-            green "✅ Socks5 IP白名单已生效（仅允许：${ips_raw}）"
+            if _save_iptables_rules; then
+                green "✅ Socks5 IP白名单已生效（仅允许：${ips_raw}）"
+            else
+                red "❗ 白名单规则已写入运行时，但持久化保存失败（重启后可能丢失）"
+                return 1
+            fi
         else
-            red "❗ 白名单默认拦截规则(DROP)写入失败，socks5 仍可能对所有 IP 开放"
+            red "❗ 白名单默认拦截规则(DROP)写入失败（iptables/ip6tables 缺失或权限不足），socks5 仍可能对所有 IP 开放"
             return 1
         fi
     elif [ "$_valid_ip" = false ]; then
@@ -3201,8 +3233,9 @@ update_singbox() {
                 _mwork="$(mktemp -d /tmp/sb-manual.XXXXXX 2> /dev/null)" || _mwork=""
                 if [ -n "$_mwork" ] && tar -xzf "$tmp_archive" -C "$_mwork" 2> /dev/null; then
                     _mbin="$_mwork/sing-box-${sb_ver}-linux-${cpu}${sb_lib_suffix}/sing-box"
-                    [ -s "$_mbin" ] || _mbin="$(find "$_mwork" -type f -name sing-box 2> /dev/null | head -n1)"
-                    if [ -n "$_mbin" ] && [ -s "$_mbin" ]; then
+                    # 与后面正式解压使用同一路径规则（硬编码归档顶层目录），
+                    # 不能在这里用 find 放宽：否则扁平/异名布局的归档通过校验后又在正式解压阶段失败
+                    if [ -s "$_mbin" ]; then
                         chmod +x "$_mbin" 2> /dev/null || true
                         _mver="$("$_mbin" version 2> /dev/null | head -1 | awk '/version/{print $NF}')"
                         [ "$_mver" = "$sb_ver" ] || _mok=0
@@ -4782,7 +4815,10 @@ install_log_rotate() {
         return 0
     fi
     local ct_tmp
-    ct_tmp="$(mktemp /tmp/crontab.XXXXXX 2> /dev/null)" || ct_tmp="/tmp/crontab.tmp.$$"
+    if ! ct_tmp="$(_sb_mktemp_file crontab)"; then
+        yellow "⚠ 无法创建安全的临时文件，为避免覆盖已有定时任务未改动 crontab；日志轮转未更新"
+        return 1
+    fi
     if ! crontab_dump_to "$ct_tmp" 2> /dev/null; then
         yellow "⚠ 读取现有 crontab 失败，为避免覆盖已有定时任务未改动 crontab；日志轮转未更新（可手动执行 ${LOG_ROTATE_SCRIPT}）"
         rm -f "$ct_tmp"
@@ -5231,7 +5267,10 @@ install_service_watchdog() {
         return 0
     fi
     local ct_tmp
-    ct_tmp="$(mktemp /tmp/crontab.XXXXXX 2> /dev/null)" || ct_tmp="/tmp/crontab.tmp.$$"
+    if ! ct_tmp="$(_sb_mktemp_file crontab)"; then
+        yellow "⚠ 无法创建安全的临时文件，为避免覆盖已有定时任务未改动 crontab；看门狗未更新"
+        return 1
+    fi
     if ! crontab_dump_to "$ct_tmp" 2> /dev/null; then
         yellow "⚠ 读取现有 crontab 失败，为避免覆盖已有定时任务未改动 crontab；看门狗未更新（可手动执行 ${WATCHDOG_SCRIPT}）"
         rm -f "$ct_tmp"
@@ -6285,13 +6324,15 @@ ensure_cloudflared() {
     fi
 
     debug_log "【调试】ensure_cloudflared：cloudflared 二进制文件权限设置成功"
-    # 落盘版本缓存（menu_status_block 只读此文件，不再对运行中的隧道执行 version 探测）
-    local _cfv="$( "$out" --version 2> /dev/null | grep -oE '[0-9]{4}\.[0-9]+\.[0-9]+' | head -1 )"
-    [ -n "$_cfv" ] && printf '%s' "$_cfv" > "$CF_VER_FILE" 2> /dev/null || true
+    # 先记录新版本号，但等二进制原子替换成功后再落盘版本缓存
+    # （替换失败时保留旧二进制，缓存也必须仍是旧版本，避免菜单误显示新版本）
+    local _cfv=""
+    _cfv="$( "$out" --version 2> /dev/null | grep -oE '[0-9]{4}\.[0-9]+\.[0-9]+' | head -1 )"
 
     # 全部校验通过后才原子替换正式路径（此时才动线上二进制）
     mv -f "$out" "$SINGBOX_FOLDER_PATH/cloudflared" || { rm -f "$out" 2> /dev/null; red "❌ 安装 cloudflared 失败（无法覆盖 $SINGBOX_FOLDER_PATH/cloudflared）"; return 1; }
     chmod +x "$SINGBOX_FOLDER_PATH/cloudflared" 2> /dev/null || true
+    [ -n "$_cfv" ] && printf '%s' "$_cfv" > "$CF_VER_FILE" 2> /dev/null || true
     return 0
 }
 
@@ -6548,6 +6589,35 @@ _argo_pid() {
     printf '%s' "$_p"
 }
 
+# 固定 Argo 隧道进程是否存活：必须匹配当前固定模式（JSON 的 --config .../tunnel.yml
+# 或 Token 的 --token），不能只看「有 cloudflared 进程」—— 临时隧道进程或正在退出的旧进程
+# 会让固定隧道启动失败的检查误判为成功。
+_fixed_argo_running() {
+    local _p _c _bin="$SINGBOX_FOLDER_PATH/cloudflared" _mode=""
+    if [ -s "$SINGBOX_FOLDER_PATH/tunnel.yml" ]; then
+        _mode="json"
+    elif [ -s "$SINGBOX_FOLDER_PATH/sbargotoken" ]; then
+        _mode="token"
+    else
+        return 1
+    fi
+    for _p in $(_sb_bin_pids cloudflared "$_bin" 2> /dev/null); do
+        [ -r "/proc/$_p/cmdline" ] || continue
+        _c="$(tr '\0' ' ' < "/proc/$_p/cmdline" 2> /dev/null)"
+        case "$_c" in *"tunnel --url"*) continue ;; esac
+        if [ "$_mode" = "json" ]; then
+            case "$_c" in
+                *"--config $SINGBOX_FOLDER_PATH/tunnel.yml"*) return 0 ;;
+            esac
+        else
+            case "$_c" in
+                *"run --token"* | *"tunnel"*"--token"*) return 0 ;;
+            esac
+        fi
+    done
+    return 1
+}
+
 # 无守护进程启动 Argo
 start_argo_no_daemon() {
     local mode="$1"
@@ -6643,12 +6713,12 @@ wait_and_check_argo() {
             # 不代表进程没有立刻因 token/配置错误退出）
             local _fi=0
             while [ "$_fi" -lt 5 ]; do
-                [ -n "$(_sb_bin_pids cloudflared "$SINGBOX_FOLDER_PATH/cloudflared")" ] && break
+                _fixed_argo_running && break
                 sleep 1
                 _fi=$((_fi + 1))
             done
-            if [ -z "$(_sb_bin_pids cloudflared "$SINGBOX_FOLDER_PATH/cloudflared")" ]; then
-                red "❌ 固定 Argo 隧道进程未运行，请查看：$LOGS_DIR/argo.log"
+            if ! _fixed_argo_running; then
+                red "❌ 固定 Argo 隧道进程未运行（或仍在跑旧/临时隧道），请查看：$LOGS_DIR/argo.log"
                 return 1
             fi
             purple "✅ 固定 Argo 域名：$ARGO_DOMAIN"
@@ -8083,18 +8153,27 @@ append_jh() {
     # 只写纯文本到聚合文件，禁止任何颜色码污染订阅
     # ❗ 用 printf '%s\n' 而非 echo -e：防止节点名/域名里带 \n、\x.. 时被解释成转义注入订阅内容
     # ✅ 每个节点（协议）之间插一个空行，方便可视化（文件头 / 连续空行都不会出现）
-    if [ -s "$SINGBOX_FOLDER_PATH/jh.txt" ] && [ -n "$(tail -n1 "$SINGBOX_FOLDER_PATH/jh.txt" 2>/dev/null)" ]; then
-        printf '%s\n' "" >> "$SINGBOX_FOLDER_PATH/jh.txt"
+    # _JH_TARGET 用于先写入临时文件、全部成功后再原子替换线上 jh.txt；写入失败记到 _JH_ERR
+    local _f="${_JH_TARGET:-$SINGBOX_FOLDER_PATH/jh.txt}"
+    if [ -s "$_f" ] && [ -n "$(tail -n1 "$_f" 2>/dev/null)" ]; then
+        if ! printf '%s\n' "" >> "$_f" 2>/dev/null; then
+            _JH_ERR=1
+            return 1
+        fi
     fi
-    printf '%s\n' "$1" >> "$SINGBOX_FOLDER_PATH/jh.txt"
+    if ! printf '%s\n' "$1" >> "$_f" 2>/dev/null; then
+        _JH_ERR=1
+        return 1
+    fi
+    return 0
 }
 
 # 插到聚合文件最开头：用于"另一地址族"节点，让客户端列表里它排第一
 #   与 append_jh 保持同样的空行规则（条目之间留一行，文件头/连续空行不会出现）
 prepend_jh() {
-    local _f="$SINGBOX_FOLDER_PATH/jh.txt" _tmp
+    local _f="${_JH_TARGET:-$SINGBOX_FOLDER_PATH/jh.txt}" _tmp
     _tmp="${_f}.prepend.$$"
-    {
+    if ( umask 077; {
         printf '%s\n' "$1"
         if [ -s "$_f" ] && [ -n "$(tail -n1 "$_f" 2> /dev/null)" ]; then
             printf '\n'
@@ -8102,7 +8181,12 @@ prepend_jh() {
         if [ -s "$_f" ]; then
             cat "$_f"
         fi
-    } > "$_tmp" 2> /dev/null && mv -f "$_tmp" "$_f" || rm -f "$_tmp"
+    } > "$_tmp" 2> /dev/null ) && mv -f "$_tmp" "$_f" 2> /dev/null; then
+        return 0
+    fi
+    rm -f "$_tmp" 2> /dev/null
+    _JH_ERR=1
+    return 1
 }
 
 # 节点名称片段统一做 URL 编码（防空格/#/?/& 等特殊字符破坏链接，同时防换行污染订阅）
@@ -8553,7 +8637,27 @@ _regen_links_body() {
         red "❌ 缺少 server_ip / direct_host，已中止生成节点/订阅（保留原 jh.txt）" >&2
         return 1
     fi
-    rm -rf "$SINGBOX_FOLDER_PATH/jh.txt"
+    # sb.json 缺失/损坏或缺少 jq 时，下面 sb_inbound_exists 会全部返回假 → 不能先清空旧 jh.txt，
+    # 否则会把可用节点和订阅一起清空还报成功
+    if [ ! -s "$SINGBOX_FOLDER_PATH/sb.json" ] \
+        || ! command -v jq > /dev/null 2>&1 \
+        || ! jq empty "$SINGBOX_FOLDER_PATH/sb.json" > /dev/null 2>&1; then
+        red "❌ sb.json 缺失、损坏或缺少 jq，已中止生成节点/订阅（保留原 jh.txt）" >&2
+        return 1
+    fi
+    # 新节点列表先写临时文件，全部生成成功后再替换 jh.txt；中途失败保留旧节点/订阅
+    local _gen_jh="${SINGBOX_FOLDER_PATH}/.jh.new.$$"
+    rm -f "$_gen_jh" 2> /dev/null || {
+        red "❌ 清理临时节点文件失败：${_gen_jh}" >&2
+        return 1
+    }
+    # 从创建起就 umask 077（临时文件含全部节点口令，不能先按默认 umask 短暂可读）
+    if ! ( umask 077; : > "$_gen_jh" ) 2> /dev/null; then
+        red "❌ 创建临时节点文件失败：${_gen_jh}" >&2
+        return 1
+    fi
+    _JH_TARGET="$_gen_jh"
+    _JH_ERR=0
 
     echo "*********************************************************"
     purple "Singbox脚本输出节点配置如下："
@@ -8759,18 +8863,67 @@ _regen_links_body() {
         echo
     fi
 
+    if [ "${_JH_ERR:-0}" = "1" ]; then
+        rm -f "$_gen_jh" 2> /dev/null
+        _JH_TARGET=""
+        red "❌ 写入新节点列表失败，已保留原 jh.txt/订阅" >&2
+        return 1
+    fi
+    if [ ! -s "$_gen_jh" ] \
+        && ! jq -e '((.inbounds // []) | length) == 0' "$SINGBOX_FOLDER_PATH/sb.json" > /dev/null 2>&1; then
+        rm -f "$_gen_jh" 2> /dev/null
+        _JH_TARGET=""
+        red "❌ sb.json 中有 inbound 但未生成任何节点，已保留原 jh.txt/订阅" >&2
+        return 1
+    fi
+    if [ ! -e "$_gen_jh" ]; then
+        : > "$_gen_jh" 2> /dev/null || {
+            _JH_TARGET=""
+            red "❌ 创建临时节点文件失败：${_gen_jh}" >&2
+            return 1
+        }
+    fi
+    chmod 600 "$_gen_jh" 2> /dev/null || true
+    local _old_jh_bak="" _had_old_jh=0
+    if [ -s "$SINGBOX_FOLDER_PATH/jh.txt" ]; then
+        _old_jh_bak="${SINGBOX_FOLDER_PATH}/.jh.old.$$"
+        if ! cp -p "$SINGBOX_FOLDER_PATH/jh.txt" "$_old_jh_bak" 2> /dev/null; then
+            rm -f "$_gen_jh" 2> /dev/null
+            _JH_TARGET=""
+            red "❌ 备份原 jh.txt 失败，已中止生成（保留原节点/订阅）" >&2
+            return 1
+        fi
+        _had_old_jh=1
+    fi
+    if ! mv -f "$_gen_jh" "$SINGBOX_FOLDER_PATH/jh.txt" 2> /dev/null; then
+        rm -f "$_gen_jh" "$_old_jh_bak" 2> /dev/null
+        _JH_TARGET=""
+        red "❌ 替换 jh.txt 失败，已保留原节点/订阅" >&2
+        return 1
+    fi
+    _JH_TARGET=""
+    chmod 600 "$SINGBOX_FOLDER_PATH/jh.txt" 2> /dev/null || true
+
     local _sub_rc=0
     update_subscription_file || _sub_rc=$?
-
-    # jh.txt 内含全部节点口令，收紧权限
-    chmod 600 "$SINGBOX_FOLDER_PATH/jh.txt" 2>/dev/null || true
+    if [ "$_sub_rc" -ne 0 ]; then
+        # 订阅文件没有更新成功：恢复旧 jh.txt，避免节点列表与旧 sub.txt 不一致
+        if [ "$_had_old_jh" = "1" ]; then
+            mv -f "$_old_jh_bak" "$SINGBOX_FOLDER_PATH/jh.txt" 2> /dev/null || rm -f "$_old_jh_bak" 2> /dev/null || true
+            chmod 600 "$SINGBOX_FOLDER_PATH/jh.txt" 2> /dev/null || true
+        else
+            rm -f "$SINGBOX_FOLDER_PATH/jh.txt" 2> /dev/null || true
+        fi
+        return "$_sub_rc"
+    fi
+    [ "$_had_old_jh" = "1" ] && rm -f "$_old_jh_bak" 2> /dev/null || true
 
     # 自动上报（默认关闭）：只有 REPORT_FLAG=1 才把节点推到 sub-merge
     # 节点文件为空时不要触发上报（submerge_report 会尝试重新生成并抢同一把生成锁，空等 30s）
     if [ -s "$SINGBOX_FOLDER_PATH/jh.txt" ]; then
         submerge_auto_report || true
     fi
-    return "$_sub_rc"
+    return 0
 }
 
 # SNI/端口等配置修改后统一调用：先刷新订阅，最后重启 sing-box 使新配置生效
@@ -8785,13 +8938,13 @@ refresh_sb_and_sub() {
 # 卸载沙箱 Nginx：mode=del 仅停进程保留二进制；mode=delall 删除整个沙箱目录。
 # 绝不 pkill 按名进程、绝不 stop/disable 系统或宝塔的 nginx 服务。
 cleanup_nginx() {
-    local mode="${1:-del}"
+    local mode="${1:-del}" _stop_rc=0
 
     # 先移除服务托管，再停进程（否则 systemd 会把刚停的 nginx 又拉起来）
     remove_nginx_unit
 
-    # 停沙箱进程（按 pid 文件）
-    nginx_stop
+    # 停沙箱进程（按 pid 文件）；失败不能让卸载继续报成功
+    nginx_stop || _stop_rc=$?
     # pid 文件丢了 / 手动拉起过的孤儿：按 exe 路径兜底清掉，否则下次安装抢不到端口
     sb_nginx_kill_orphan
 
@@ -8800,6 +8953,11 @@ cleanup_nginx() {
 
     # 清理旧版误写到系统 nginx 的遗留配置（只删本脚本文件）
     cleanup_legacy_system_nginx_conf
+
+    if [ "$_stop_rc" -ne 0 ]; then
+        red "❌ 沙箱 Nginx 停止失败（详见上方提示）"
+        return 1
+    fi
 
     if [ "$mode" = "delall" ]; then
         rm -rf "$SB_NGINX_DIR" 2> /dev/null
@@ -8835,13 +8993,21 @@ cleandel() {
 
     # 处理 crontab，兼容 Debian 和 Alpine
     white "  ▸ 清理定时任务..."
-    # 用 mktemp 避免固定路径 /tmp/crontab.tmp 被本地用户 symlink 劫持
-    local ct_tmp
-    ct_tmp="$(mktemp /tmp/crontab.XXXXXX 2> /dev/null)" || ct_tmp="/tmp/crontab.tmp.$$"
+    # 用安全的私有临时文件避免 /tmp 固定/可预测路径被本地用户 symlink 劫持
+    local ct_tmp=""
+    if ! ct_tmp="$(_sb_mktemp_file crontab)"; then
+        ct_tmp=""
+        yellow "  ⚠ 无法创建安全的临时文件，跳过定时任务清理"
+        _fail=1
+    fi
     if ! command -v crontab > /dev/null 2>&1; then
         yellow "  ⚠ 未找到 crontab，跳过定时任务清理"
+        [ -n "$ct_tmp" ] && rm -f "$ct_tmp" 2> /dev/null
+    elif [ -z "$ct_tmp" ]; then
+        : # 上面已提示并记 _fail
     elif ! crontab_dump_to "$ct_tmp" 2> /dev/null; then
         yellow "  ⚠ 读取现有 crontab 失败，跳过定时任务清理（避免清空其它用户任务）"
+        rm -f "$ct_tmp" 2> /dev/null
     else
         # 只删本脚本自己写的任务；原来的 /.*singbox.*/d 会把用户任何含 singbox 的
         # 无关定时任务一起删掉
@@ -8902,13 +9068,17 @@ cleandel() {
 
     # 清理 nginx（mode 透传：del 保留沙箱二进制，delall 全删）
     white "  ▸ 清理 Nginx..."
-    cleanup_nginx "$mode"
+    cleanup_nginx "$mode" || _fail=1
 
     # 清理本脚本添加的 iptables/ip6tables 规则
     white "  ▸ 清理防火墙规则..."
     flush_singbox_iptables_rules
-    _save_iptables_rules
-    green "  ✓ 防火墙规则已清理"
+    if _save_iptables_rules; then
+        green "  ✓ 防火墙规则已清理"
+    else
+        yellow "  ⚠ 防火墙规则已从运行时清理，但持久化保存失败（重启后可能恢复旧规则）"
+        _fail=1
+    fi
 
     # 清理文件夹
     white "  ▸ 清理配置文件..."
@@ -9080,11 +9250,11 @@ argorestart() {
             return 1
         fi
         while [ "$_i" -lt 5 ]; do
-            [ -n "$(_sb_bin_pids cloudflared "$SINGBOX_FOLDER_PATH/cloudflared")" ] && return 0
+            _fixed_argo_running && return 0
             sleep 1
             _i=$((_i + 1))
         done
-        red "❌ Argo 服务已执行重启但未检测到 cloudflared 进程，请查看：journalctl -u argo -n 50 --no-pager"
+        red "❌ Argo 服务已执行重启但未检测到对应模式的 cloudflared 进程，请查看：journalctl -u argo -n 50 --no-pager"
         return 1
     fi
 
@@ -9098,11 +9268,11 @@ argorestart() {
         fi
         _i=0
         while [ "$_i" -lt 5 ]; do
-            [ -n "$(_sb_bin_pids cloudflared "$SINGBOX_FOLDER_PATH/cloudflared")" ] && return 0
+            _fixed_argo_running && return 0
             sleep 1
             _i=$((_i + 1))
         done
-        red "❌ Argo 服务已执行重启但未检测到 cloudflared 进程，请查看：$LOGS_DIR/argo.log"
+        red "❌ Argo 服务已执行重启但未检测到对应模式的 cloudflared 进程，请查看：$LOGS_DIR/argo.log"
         return 1
     fi
 
@@ -10528,9 +10698,10 @@ query_ip_region() {
             [ -n "$_ci" ] && [ "$_ci" != "$_rn" ] && _region="$_region $_ci"
             geo_set_out "$_ip" "$_region"
             echo "$_region"
+            return 0
             ;;
     esac
-    return 0
+    return 1
 }
 
 menu_collect_install() {
@@ -12393,25 +12564,41 @@ edit_argo_menu() {
                 rm -f "$SINGBOX_FOLDER_PATH/tunnel.yml" "$SINGBOX_FOLDER_PATH/tunnel.json" "$SINGBOX_FOLDER_PATH/sbargotoken"
                 if ! prepare_argo_credentials "$_a" "$_d" "$(_eff_argo_pt)"; then
                     rm -f "$SINGBOX_FOLDER_PATH/tunnel.yml" "$SINGBOX_FOLDER_PATH/tunnel.json" "$SINGBOX_FOLDER_PATH/sbargotoken" "$SINGBOX_FOLDER_PATH/argo_domain"
+                    local _rb_fail=0
                     if [ -n "$_abak" ]; then
                         for _f in tunnel.yml tunnel.json sbargotoken argo_domain; do
-                            [ -e "$_abak/$_f" ] && cp -p "$_abak/$_f" "$SINGBOX_FOLDER_PATH/$_f" 2> /dev/null
+                            if [ -e "$_abak/$_f" ]; then
+                                cp -p "$_abak/$_f" "$SINGBOX_FOLDER_PATH/$_f" 2> /dev/null || _rb_fail=1
+                            fi
                         done
                     fi
-                    [ -n "$_abak" ] && rm -rf "$_abak"
-                    red "❌ Argo 凭据校验失败，已回滚到原来的凭据"
+                    if [ "$_rb_fail" = "0" ]; then
+                        [ -n "$_abak" ] && rm -rf "$_abak"
+                        red "❌ Argo 凭据校验失败，已回滚到原来的凭据"
+                    else
+                        red "❌ Argo 凭据校验失败，且回滚旧凭据部分失败；备份保留在：${_abak:-无}"
+                        [ -n "$_abak" ] && yellow "   请手动从该目录恢复 tunnel.yml / tunnel.json / sbargotoken / argo_domain"
+                    fi
                     menu_pause; continue
                 fi
                 if ! sb_write_atomic "$SINGBOX_FOLDER_PATH/argo_domain" "$_d" 600 \
                     || { [ "$ARGO_MODE" = "token" ] && ! sb_write_atomic "$SINGBOX_FOLDER_PATH/sbargotoken" "$_a" 600; }; then
                     rm -f "$SINGBOX_FOLDER_PATH/tunnel.yml" "$SINGBOX_FOLDER_PATH/tunnel.json" "$SINGBOX_FOLDER_PATH/sbargotoken" "$SINGBOX_FOLDER_PATH/argo_domain"
+                    local _rb_fail=0
                     if [ -n "$_abak" ]; then
                         for _f in tunnel.yml tunnel.json sbargotoken argo_domain; do
-                            [ -e "$_abak/$_f" ] && cp -p "$_abak/$_f" "$SINGBOX_FOLDER_PATH/$_f" 2> /dev/null
+                            if [ -e "$_abak/$_f" ]; then
+                                cp -p "$_abak/$_f" "$SINGBOX_FOLDER_PATH/$_f" 2> /dev/null || _rb_fail=1
+                            fi
                         done
                     fi
-                    [ -n "$_abak" ] && rm -rf "$_abak"
-                    red "❌ 写入 Argo 域名/凭据文件失败，已回滚到原来的凭据"
+                    if [ "$_rb_fail" = "0" ]; then
+                        [ -n "$_abak" ] && rm -rf "$_abak"
+                        red "❌ 写入 Argo 域名/凭据文件失败，已回滚到原来的凭据"
+                    else
+                        red "❌ 写入 Argo 域名/凭据文件失败，且回滚旧凭据部分失败；备份保留在：${_abak:-无}"
+                        [ -n "$_abak" ] && yellow "   请手动从该目录恢复 tunnel.yml / tunnel.json / sbargotoken / argo_domain"
+                    fi
                     menu_pause; continue
                 fi
                 [ -n "$_abak" ] && rm -rf "$_abak"
@@ -12462,10 +12649,46 @@ edit_argo_menu() {
                     continue
                 fi
                 # 临时隧道必须落盘 argoport：看门狗/重启都靠它判断与回源。
-                # 先写端口再删旧凭据/停服务：写入失败时原固定隧道配置完全未动，可安全重试。
+                # 先备份旧固定隧道凭据/服务单元，失败时能恢复；备份不完整则不动原配置。
+                local _tbak="" _t_need_bak=0 _t_bak_sys=0 _t_bak_openrc=0 _t_had_argoport=0 _t_old_argoport=""
+                for _f in tunnel.yml tunnel.json sbargotoken argo_domain; do
+                    [ -e "$SINGBOX_FOLDER_PATH/$_f" ] && _t_need_bak=1
+                done
+                [ -f /etc/systemd/system/argo.service ] && { _t_bak_sys=1; _t_need_bak=1; }
+                [ -f /etc/init.d/argo ] && { _t_bak_openrc=1; _t_need_bak=1; }
+                if [ "$_t_need_bak" = "1" ]; then
+                    _tbak="$(mktemp -d 2> /dev/null)" || _tbak=""
+                    if [ -z "$_tbak" ]; then
+                        red "❌ 无法创建临时备份目录，已取消修改（原 Argo 配置未动）"
+                        menu_pause; continue
+                    fi
+                    _bak_ok=1
+                    for _f in tunnel.yml tunnel.json sbargotoken argo_domain; do
+                        if [ -e "$SINGBOX_FOLDER_PATH/$_f" ]; then
+                            cp -p "$SINGBOX_FOLDER_PATH/$_f" "$_tbak/$_f" 2> /dev/null || { _bak_ok=0; break; }
+                        fi
+                    done
+                    if [ "$_bak_ok" = "1" ] && [ "$_t_bak_sys" = "1" ]; then
+                        cp -p /etc/systemd/system/argo.service "$_tbak/argo.service" 2> /dev/null || _bak_ok=0
+                    fi
+                    if [ "$_bak_ok" = "1" ] && [ "$_t_bak_openrc" = "1" ]; then
+                        cp -p /etc/init.d/argo "$_tbak/argo.init" 2> /dev/null || _bak_ok=0
+                    fi
+                    if [ "$_bak_ok" != "1" ]; then
+                        rm -rf "$_tbak"
+                        _tbak=""
+                        red "❌ 备份旧 Argo 配置失败，已取消修改（原配置未动）"
+                        menu_pause; continue
+                    fi
+                fi
                 _aport="$(_eff_argo_pt)"
                 [ -n "$_aport" ] || _aport="$ARGO_DEFAULT_PORT"
+                if [ -s "$SINGBOX_FOLDER_PATH/argoport" ]; then
+                    _t_had_argoport=1
+                    _t_old_argoport="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/argoport" 2> /dev/null)"
+                fi
                 if ! sb_write_atomic "$SINGBOX_FOLDER_PATH/argoport" "$_aport"; then
+                    [ -n "$_tbak" ] && rm -rf "$_tbak"
                     red "❌ 写入 argoport 文件失败，临时 Argo 端口未记录（原 Argo 配置未改动）"
                     menu_pause; continue
                 fi
@@ -12486,10 +12709,57 @@ edit_argo_menu() {
                 _sb_kill_bin cloudflared "$SINGBOX_FOLDER_PATH/cloudflared"
                 start_argo_no_daemon "temp" "" "$_aport"
                 if ! wait_and_check_argo "临时"; then
-                    red "❌ 临时 Argo 隧道未能就绪"
+                    # 拉起临时隧道失败：结束残留临时进程并恢复原固定隧道与端口/服务配置
+                    _tpid="$(_argo_pid)"
+                    if [ -n "$_tpid" ]; then kill -9 "$_tpid" 2> /dev/null || true; fi
+                    rm -f "$LOGS_DIR/argo.pid" 2> /dev/null || true
+                    if [ "$_t_had_argoport" = "1" ]; then
+                        sb_write_atomic "$SINGBOX_FOLDER_PATH/argoport" "$_t_old_argoport" > /dev/null 2>&1 || true
+                    else
+                        rm -f "$SINGBOX_FOLDER_PATH/argoport" 2> /dev/null || true
+                    fi
+                    if [ -n "$_tbak" ]; then
+                        for _f in tunnel.yml tunnel.json sbargotoken argo_domain; do
+                            if [ -e "$_tbak/$_f" ]; then
+                                cp -p "$_tbak/$_f" "$SINGBOX_FOLDER_PATH/$_f" 2> /dev/null || true
+                            else
+                                rm -f "$SINGBOX_FOLDER_PATH/$_f" 2> /dev/null || true
+                            fi
+                        done
+                        if [ "$_t_bak_sys" = "1" ] && [ -e "$_tbak/argo.service" ]; then
+                            cp -p "$_tbak/argo.service" /etc/systemd/system/argo.service 2> /dev/null || true
+                            if command -v systemctl > /dev/null 2>&1; then
+                                systemctl daemon-reload > /dev/null 2>&1 || true
+                                systemctl enable argo > /dev/null 2>&1 || true
+                                systemctl restart argo > /dev/null 2>&1 || true
+                            fi
+                        fi
+                        if [ "$_t_bak_openrc" = "1" ] && [ -e "$_tbak/argo.init" ]; then
+                            cp -p "$_tbak/argo.init" /etc/init.d/argo 2> /dev/null || true
+                            chmod +x /etc/init.d/argo 2> /dev/null || true
+                            if command -v rc-service > /dev/null 2>&1; then
+                                rc-update add argo default > /dev/null 2>&1 || true
+                                rc-service argo restart > /dev/null 2>&1 || true
+                            fi
+                        fi
+                        if [ -s "$SINGBOX_FOLDER_PATH/sbargotoken" ]; then
+                            export ARGO_AUTH="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/sbargotoken" 2> /dev/null)"
+                            export ARGO_MODE="token"
+                        elif [ -s "$SINGBOX_FOLDER_PATH/tunnel.yml" ]; then
+                            export ARGO_MODE="json"
+                        fi
+                        if [ -s "$SINGBOX_FOLDER_PATH/argo_domain" ]; then
+                            export ARGO_DOMAIN="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/argo_domain" 2> /dev/null)"
+                        fi
+                        rm -rf "$_tbak"
+                        red "❌ 临时 Argo 隧道未能就绪，已恢复原固定隧道配置并尝试重启服务"
+                    else
+                        red "❌ 临时 Argo 隧道未能就绪"
+                    fi
                     menu_pause
                     continue
                 fi
+                [ -n "$_tbak" ] && rm -rf "$_tbak"
                 if ! ensure_nginx_if_needed > /dev/null 2>&1; then
                     yellow "⚠️ 沙箱 Nginx 未就绪，Argo 回源可能不可用（详见 nginx 错误日志）"
                 fi
@@ -12559,6 +12829,25 @@ edit_argo_menu() {
     done
 }
 
+# Argo 协议开关变化后：按当前 need_argo/订阅/ws_cdn 重配或停用 Nginx、刷新防火墙，
+# 再重建节点并重启 sing-box（只刷新节点会漏掉 nginx 未启动/旧端口未放行/不再需要时未停服）
+_refresh_argo_proto_change() {
+    local _ngx_ok=1 _fw_ok=1 _sub_ok=1
+    ensure_nginx_if_needed > /dev/null 2>&1 || _ngx_ok=0
+    refresh_firewall_rules || _fw_ok=0
+    refresh_sb_and_sub || _sub_ok=0
+    if [ "$_ngx_ok" != "1" ]; then
+        red "❌ 沙箱 Nginx 准备/停用失败（Argo 回源入口可能不可用），请检查 $SB_NGINX_DIR/logs/error.log"
+    fi
+    if [ "$_fw_ok" != "1" ]; then
+        red "❌ 防火墙规则刷新失败（端口可能未放行），请检查上方提示/日志"
+    fi
+    if [ "$_sub_ok" != "1" ]; then
+        red "❌ Argo 协议已更新，但节点/订阅刷新或服务重启失败，请检查上方提示/日志"
+    fi
+    [ "$_ngx_ok" = "1" ] && [ "$_fw_ok" = "1" ] && [ "$_sub_ok" = "1" ]
+}
+
 # 切换 Argo 使用协议（Vmess-WS-TLS / Trojan-WS-TLS / Vless-WS-TLS，多选可任意组合）
 edit_argo_protocol_menu() {
     local _tmp
@@ -12577,7 +12866,7 @@ edit_argo_protocol_menu() {
         case "$_tmp" in
             0) return ;;
             1)
-                if [ ! -s "$SINGBOX_FOLDER_PATH/port_vm_ws" ]; then
+                if ! sb_inbound_exists "vmess-sb"; then
                     red "❌ 未安装 Vmess-WS 协议，无法启用。"; menu_pause; continue
                 fi
                 if argo_proto_enabled vmess; then
@@ -12596,14 +12885,13 @@ edit_argo_protocol_menu() {
                         yellow "⚠️ 尚未配置 Argo 隧道，请到 [4][4] 选择固定/临时隧道并填写凭据"
                     fi
                 fi
-                if ! refresh_sb_and_sub; then
-                    red "❌ Argo 协议已更新，但节点/订阅刷新或服务重启失败，请检查上方提示/日志"
+                if ! _refresh_argo_proto_change; then
                     menu_pause; continue
                 fi
                 menu_pause
                 ;;
             2)
-                if [ ! -s "$SINGBOX_FOLDER_PATH/port_tr" ]; then
+                if ! sb_inbound_exists "trojan-ws-sb"; then
                     red "❌ 未安装 Trojan-WS 协议，无法启用。"; menu_pause; continue
                 fi
                 if argo_proto_enabled trojan; then
@@ -12622,14 +12910,13 @@ edit_argo_protocol_menu() {
                         yellow "⚠️ 尚未配置 Argo 隧道，请到 [4][4] 选择固定/临时隧道并填写凭据"
                     fi
                 fi
-                if ! refresh_sb_and_sub; then
-                    red "❌ Argo 协议已更新，但节点/订阅刷新或服务重启失败，请检查上方提示/日志"
+                if ! _refresh_argo_proto_change; then
                     menu_pause; continue
                 fi
                 menu_pause
                 ;;
             3)
-                if ! jq -e '.inbounds[]? | select(.tag == "vless-ws-sb")' "$SINGBOX_FOLDER_PATH/sb.json" > /dev/null 2>&1; then
+                if ! sb_inbound_exists "vless-ws-sb"; then
                     red "❌ 未安装 Vless-WS 协议，无法启用。"; menu_pause; continue
                 fi
                 if argo_proto_enabled vless; then
@@ -12648,8 +12935,7 @@ edit_argo_protocol_menu() {
                         yellow "⚠️ 尚未配置 Argo 隧道，请到 [4][4] 选择固定/临时隧道并填写凭据"
                     fi
                 fi
-                if ! refresh_sb_and_sub; then
-                    red "❌ Argo 协议已更新，但节点/订阅刷新或服务重启失败，请检查上方提示/日志"
+                if ! _refresh_argo_proto_change; then
                     menu_pause; continue
                 fi
                 menu_pause
@@ -12662,8 +12948,8 @@ edit_argo_protocol_menu() {
 # 修改 Argo 某一协议启用状态并落盘 argo 列表/每协议标记（_set_argo_proto <proto> <on|off>）
 _set_argo_proto() {
     local p="$1" act="$2" new=""
-    [ -e "$SINGBOX_FOLDER_PATH/argo" ] && new="$(cat "$SINGBOX_FOLDER_PATH/argo" 2>/dev/null)"
-    [ -z "$new" ] && new="$(argo_proto_list)"
+    # 与 argo_proto_list / need_argo 一致：环境变量优先于落盘文件
+    new="$(argo_proto_list)"
     if [ "$act" = "on" ]; then
         case ",$new," in
             *",$p,"*) : ;;
@@ -13096,6 +13382,16 @@ edit_socks5_whitelist_menu() {
                 reading "白名单IP: " _input
                 # 先归一化：纯空白输入应视为「清空」，不能落盘成空列表却把白名单开关置为 true
                 _input="$(_socks5_norm_ips "$_input")"
+                # 修改两个文件前先快照，第二步写入失败时回滚，避免「IP 文件已变、开关文件仍是旧值」
+                local _old_ips="" _had_ips=0 _old_wl_flag="" _had_wl_flag=0
+                if [ -s "$SINGBOX_FOLDER_PATH/socks5_ips" ]; then
+                    _old_ips="$(cat "$SINGBOX_FOLDER_PATH/socks5_ips" 2> /dev/null)"
+                    _had_ips=1
+                fi
+                if [ -s "$SINGBOX_FOLDER_PATH/socks5_wl_flag" ]; then
+                    _old_wl_flag="$(cat "$SINGBOX_FOLDER_PATH/socks5_wl_flag" 2> /dev/null | tr -d '\r\n')"
+                    _had_wl_flag=1
+                fi
                 if [ -n "$_input" ]; then
                     _wl_bad="$(_socks5_invalid_ip_list "$_input")"
                     if [ -n "$_wl_bad" ]; then
@@ -13105,6 +13401,16 @@ edit_socks5_whitelist_menu() {
                     fi
                     if ! sb_write_atomic "$SINGBOX_FOLDER_PATH/socks5_ips" "$_input" \
                         || ! sb_write_atomic "$SINGBOX_FOLDER_PATH/socks5_wl_flag" "true"; then
+                        if [ "$_had_ips" = "1" ]; then
+                            sb_write_atomic "$SINGBOX_FOLDER_PATH/socks5_ips" "$_old_ips" > /dev/null 2>&1 || true
+                        else
+                            rm -f "$SINGBOX_FOLDER_PATH/socks5_ips" 2> /dev/null || true
+                        fi
+                        if [ "$_had_wl_flag" = "1" ]; then
+                            sb_write_atomic "$SINGBOX_FOLDER_PATH/socks5_wl_flag" "$_old_wl_flag" > /dev/null 2>&1 || true
+                        else
+                            rm -f "$SINGBOX_FOLDER_PATH/socks5_wl_flag" 2> /dev/null || true
+                        fi
                         red "❌ 写入白名单文件失败，白名单配置未更新"
                         menu_pause; continue
                     fi
@@ -13126,6 +13432,16 @@ edit_socks5_whitelist_menu() {
                 else
                     if ! rm -f "$SINGBOX_FOLDER_PATH/socks5_ips" 2> /dev/null \
                         || ! sb_write_atomic "$SINGBOX_FOLDER_PATH/socks5_wl_flag" "false"; then
+                        if [ "$_had_ips" = "1" ]; then
+                            sb_write_atomic "$SINGBOX_FOLDER_PATH/socks5_ips" "$_old_ips" > /dev/null 2>&1 || true
+                        else
+                            rm -f "$SINGBOX_FOLDER_PATH/socks5_ips" 2> /dev/null || true
+                        fi
+                        if [ "$_had_wl_flag" = "1" ]; then
+                            sb_write_atomic "$SINGBOX_FOLDER_PATH/socks5_wl_flag" "$_old_wl_flag" > /dev/null 2>&1 || true
+                        else
+                            rm -f "$SINGBOX_FOLDER_PATH/socks5_wl_flag" 2> /dev/null || true
+                        fi
                         red "❌ 清空白名单文件失败，白名单配置未更新"
                         menu_pause; continue
                     fi
@@ -13174,7 +13490,8 @@ _resolve_domain_ips_impl() {
     fi
     [ -n "$f" ] || return 1
     # 陷阱里立刻展开路径：函数返回后局部变量 f 已失效，单引号 trap 会变成 rm -f ""
-    trap "rm -f $(printf '%q' "$f")" EXIT HUP INT TERM
+    trap "rm -f $(printf '%q' "$f")" EXIT
+    trap "exit 143" HUP INT TERM
     : > "$f" 2> /dev/null || { rm -f "$f" 2> /dev/null; return 1; }
     # 1) getent：glibc(Debian/Ubuntu) 有 ahosts/ahostsv6；busybox(Alpine) 只有 hosts
     if command -v getent >/dev/null 2>&1; then
@@ -13222,6 +13539,20 @@ _resolve_domain_ips_impl() {
     return 0
 }
 
+# 递归结束指定 pid 的所有后代进程（不含该 pid 自身），避免 shell 函数被超时终止后
+# 还留下 getent/host/nslookup/curl 等子进程继续挂着。
+_sb_kill_descendants_of() {
+    local _root="${1:-}" _p
+    case "$_root" in '' | *[!0-9]*) return 0 ;; esac
+    for _p in /proc/[0-9]*; do
+        _p="${_p#/proc/}"
+        [ "$_p" = "$_root" ] && continue
+        [ "$(_pid_ppid "$_p" 2>/dev/null)" = "$_root" ] || continue
+        _sb_kill_descendants_of "$_p"
+        kill -9 "$_p" 2> /dev/null || true
+    done
+}
+
 # 限时执行 shell 函数（timeout 是外部命令，无法执行 shell 函数：execvp 找不到同名程序，
 # 必然以 127 失败且 stderr 被丢弃，导致功能静默失效）。这里用「后台执行 + 看门狗 kill」实现，
 # stdout 原样返回，超时则返回子进程被杀的状态码。
@@ -13237,12 +13568,15 @@ _sb_run_with_timeout() {
     _pid=$!
     (
         sleep "$_secs"
-        kill -9 "$_pid" 2> /dev/null
+        _sb_kill_descendants_of "$_pid"
+        kill -TERM "$_pid" 2> /dev/null || true
+        sleep 0.2
+        kill -9 "$_pid" 2> /dev/null || true
     ) > /dev/null 2>&1 &
     _wd=$!
     wait "$_pid" 2> /dev/null
     _rc=$?
-    kill -9 "$_wd" 2> /dev/null
+    kill -9 "$_wd" 2> /dev/null || true
     cat "$_out" 2> /dev/null
     rm -f "$_out" 2> /dev/null
     return "$_rc"
@@ -14729,12 +15063,12 @@ add_rule_menu() {
         yellow "规则集 '${rule_tag}' 已启用。"; menu_pause; return
     fi
 
-    # 选择分流流量要走的出站（排除 direct/block，参照 lwsb 排除 direct）
+    # 选择分流流量要走的出站（排除 direct/block；WARP 在 .endpoints 里，也要一起列出）
     local -a out_tags=()
     local _ot
     while IFS= read -r _ot; do
         [ -n "$_ot" ] && out_tags+=("$_ot")
-    done < <(jq -r '.outbounds[]? | select(.tag != "direct" and .tag != "block") | .tag' "$sbj" 2>/dev/null)
+    done < <(jq -r '[(.outbounds[]?), (.endpoints[]?)] | .[]? | select(.tag != "direct" and .tag != "block") | .tag' "$sbj" 2>/dev/null)
     local selected_out _out_choice
     if [ ${#out_tags[@]} -eq 0 ]; then
         selected_out="wireguard-out"
@@ -15789,10 +16123,31 @@ submerge_record() {
     return 0
 }
 
-# 从 JSON 里取字段（不依赖 jq，grep -oE 兼容 BSD/GNU/busybox）
-_submerge_jstr() { grep -oE "\"$1\":\"[^\"]*\"" "$2" 2> /dev/null | head -n1 | sed 's/^[^:]*:"//; s/"$//'; }
-_submerge_jnum() { grep -oE "\"$1\":[0-9]+" "$2" 2> /dev/null | head -n1 | sed 's/.*://'; }
-_submerge_jbool() { grep -oE "\"$1\":(true|false)" "$2" 2> /dev/null | head -n1 | sed 's/.*://'; }
+# 从 JSON 里取字段：优先用 jq（正确处理空格与转义字符），无 jq 时退回 grep（兼容 BSD/GNU/busybox）
+_submerge_jstr() {
+    local _k="$1" _f="$2"
+    if command -v jq > /dev/null 2>&1; then
+        jq -r --arg k "$_k" 'if type == "object" then .[$k] else empty end | if type == "string" then . else empty end' "$_f" 2> /dev/null
+        return 0
+    fi
+    grep -oE "\"$_k\":\"[^\"]*\"" "$_f" 2> /dev/null | head -n1 | sed 's/^[^:]*:"//; s/"$//'
+}
+_submerge_jnum() {
+    local _k="$1" _f="$2"
+    if command -v jq > /dev/null 2>&1; then
+        jq -r --arg k "$_k" 'if type == "object" then .[$k] else empty end | select(type == "number") | tostring' "$_f" 2> /dev/null
+        return 0
+    fi
+    grep -oE "\"$_k\":[0-9]+" "$_f" 2> /dev/null | head -n1 | sed 's/.*://'
+}
+_submerge_jbool() {
+    local _k="$1" _f="$2"
+    if command -v jq > /dev/null 2>&1; then
+        jq -r --arg k "$_k" 'if type == "object" then .[$k] else empty end | select(type == "boolean") | tostring' "$_f" 2> /dev/null
+        return 0
+    fi
+    grep -oE "\"$_k\":(true|false)" "$_f" 2> /dev/null | head -n1 | sed 's/.*://'
+}
 
 # 上报当前节点（jh.txt）
 submerge_report() {
@@ -15843,7 +16198,12 @@ submerge_report() {
     _srcfile="$SINGBOX_FOLDER_PATH/jh.txt"
     _tmpf=""
     if [ -n "$_ex" ]; then
-        _tmpf="$(mktemp 2> /dev/null || echo "/tmp/submerge.nodes.$$")"
+        if ! _tmpf="$(_sb_mktemp_file submerge.nodes)"; then
+            _tmpf=""
+            red "❌ 无法创建安全的临时文件"
+            submerge_record fail "" "无法创建临时文件" "" "$_now"
+            return 1
+        fi
         submerge_filter_nodes "$SINGBOX_FOLDER_PATH/jh.txt" "$_ex" > "$_tmpf" 2> /dev/null || true
         if [ ! -s "$_tmpf" ]; then
             rm -f "$_tmpf" 2> /dev/null
@@ -15870,8 +16230,12 @@ submerge_report() {
         _url="${_url}?source=$(submerge_urlencode "$_src")"
     fi
 
-    _body="$(mktemp 2> /dev/null || echo "/tmp/submerge.body.$$")"
-    _payload="$(mktemp 2> /dev/null || echo "/tmp/submerge.payload.$$")"
+    if ! _body="$(_sb_mktemp_file submerge.body)" || ! _payload="$(_sb_mktemp_file submerge.payload)"; then
+        rm -f "$_body" "$_payload" 2> /dev/null
+        red "❌ 无法创建上报临时文件"
+        submerge_record fail "" "无法创建临时文件" "" "$_now"
+        return 1
+    fi
     if ! printf '%s' "$_b64" > "$_payload" 2> /dev/null; then
         rm -f "$_payload" "$_body" 2> /dev/null
         red "❌ 写入上报临时文件失败"
@@ -15956,7 +16320,11 @@ submerge_preview() {
     _view="$SINGBOX_FOLDER_PATH/jh.txt"
     _tmpf=""
     if [ -n "$_ex" ]; then
-        _tmpf="$(mktemp 2> /dev/null || echo "/tmp/submerge.preview.$$")"
+        if ! _tmpf="$(_sb_mktemp_file submerge.preview)"; then
+            _tmpf=""
+            red "❌ 无法创建安全的临时文件"
+            return 1
+        fi
         submerge_filter_nodes "$SINGBOX_FOLDER_PATH/jh.txt" "$_ex" > "$_tmpf" 2> /dev/null || true
         _view="$_tmpf"
     fi
