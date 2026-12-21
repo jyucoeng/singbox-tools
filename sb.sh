@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================== 作者和版本信息 ==================
-VERSION="3.2.104(2026-12-22)"
+VERSION="3.2.105(2026-12-22)"
 AUTHOR="littleDoraemon"
 # ================== 作者和版本信息 结束 ==============
 
@@ -8537,7 +8537,14 @@ subgen_lock_acquire() {
     mkdir -p "$LOGS_DIR" 2> /dev/null
     while [ "$_i" -lt "$_max" ]; do
         if mkdir "$lk" 2> /dev/null; then
-            printf '%s\n' "$$" > "$lk/pid" 2> /dev/null
+            # 必须先把持有者 pid 落盘再宣告拿到锁：pid 写失败就撤销本次抢锁重试，
+            # 否则 release 看到空 pid 或其它等待者会误判持有者身份
+            if ! printf '%s\n' "$$" > "$lk/pid" 2> /dev/null; then
+                rm -rf "$lk" 2> /dev/null || true
+                sleep 1
+                _i=$((_i + 1))
+                continue
+            fi
             _proc_start_of "$$" > "$lk/start" 2> /dev/null || true
             SUBGEN_LOCK_HELD=1
             return 0
@@ -8577,8 +8584,9 @@ subgen_lock_release() {
     if [ "${SUBGEN_LOCK_HELD:-0}" = "1" ]; then
         local _p=""
         _p="$(cat "$LOGS_DIR/.subgen.lock/pid" 2> /dev/null | tr -d ' \r\n')"
-        # 只释放自己的锁：若锁已被接管，绝不能删掉接管者的锁
-        if [ -z "$_p" ] || [ "$_p" = "$$" ]; then
+        # 只释放明确写着本进程 pid 的锁：若锁已被接管，或新持有者刚 mkdir 完但还没写完 pid
+        # （此时 pid 文件为空），都不能删掉对方的锁目录
+        if [ -n "$_p" ] && [ "$_p" = "$$" ]; then
             rm -rf "$LOGS_DIR/.subgen.lock" 2> /dev/null || true
         fi
         SUBGEN_LOCK_HELD=0
@@ -12014,7 +12022,7 @@ edit_subscription_menu() {
                     if ! setup_nginx_subscribe; then
                         red "❌ 订阅端口修改失败，已恢复原端口: ${_old_np:-未设置}"
                         if [ -n "$_old_np" ]; then
-                            printf '%s\n' "$_old_np" > "$SINGBOX_FOLDER_PATH/nginx_port"
+                            sb_write_atomic "$SINGBOX_FOLDER_PATH/nginx_port" "$_old_np" > /dev/null 2>&1 || true
                             export nginx_pt="$_old_np"
                         else
                             rm -f "$SINGBOX_FOLDER_PATH/nginx_port" 2> /dev/null
@@ -12028,7 +12036,7 @@ edit_subscription_menu() {
                     if ! nginx_restart; then
                         red "❌ Nginx 重启失败，已恢复原订阅端口: ${_old_np:-未设置}"
                         if [ -n "$_old_np" ]; then
-                            printf '%s\n' "$_old_np" > "$SINGBOX_FOLDER_PATH/nginx_port"
+                            sb_write_atomic "$SINGBOX_FOLDER_PATH/nginx_port" "$_old_np" > /dev/null 2>&1 || true
                             export nginx_pt="$_old_np"
                         else
                             rm -f "$SINGBOX_FOLDER_PATH/nginx_port" 2> /dev/null
@@ -12065,15 +12073,16 @@ edit_subscription_menu() {
                     menu_pause; continue
                 }
                 export subscribe="false"
-                if ! setup_nginx_subscribe > /dev/null 2>&1 || ! nginx_restart; then
-                    red "❌ 取消订阅失败：Nginx 配置生成或重启失败，已恢复订阅开关"
+                # 不再开启订阅时，若也未启用 Argo / ws_cdn，必须由 ensure_nginx_if_needed 统一停掉
+                # 沙箱 Nginx、清理旧订阅入口并取消托管自启（不能再 setup+nginx_restart 让它空跑）
+                if ! ensure_nginx_if_needed > /dev/null 2>&1; then
+                    red "❌ 取消订阅失败：Nginx 配置更新/停止失败，已恢复订阅开关"
                     sb_write_atomic "$SINGBOX_FOLDER_PATH/subscribe" "true" > /dev/null 2>&1 || true
                     export subscribe="true"
-                    if setup_nginx_subscribe > /dev/null 2>&1; then
-                        nginx_restart > /dev/null 2>&1 \
-                            || red "❌ 仍无法重启 Nginx，请检查 $SB_NGINX_DIR/logs/error.log"
+                    if ensure_nginx_if_needed > /dev/null 2>&1; then
+                        :
                     else
-                        red "❌ 恢复原 Nginx 配置失败，请检查 $SB_NGINX_DIR/logs/error.log"
+                        red "❌ 仍无法恢复 Nginx，请检查 $SB_NGINX_DIR/logs/error.log"
                     fi
                     refresh_firewall_rules || yellow "⚠️ 回滚后防火墙规则刷新失败，请手动检查 iptables/ip6tables"
                     menu_pause
@@ -12103,7 +12112,7 @@ edit_subscription_menu() {
 # 参数：$1=键名（如 ws_cdn_vmess_sni）  $2=host|sni|port  $3=中文名（用于提示）
 # 回车=取消；输入 - =删除该文件，回退到共享值
 _edit_proto_param() {
-    local _k="$1" _kind="$2" _tip="$3" _v="" _cur=""
+    local _k="$1" _kind="$2" _tip="$3" _v="" _cur="" _legacy=""
     _cur="$(ws_cdn_val "$_k")"
     yellow "  当前 ${_tip}: ${_cur:-（未设置，回退共享值）}"
     case "$_kind" in
@@ -12112,31 +12121,69 @@ _edit_proto_param() {
         *)    reading "  请输入新的 ${_tip} (域名或 IP；回车=取消，- =清除): " _v ;;
     esac
     [ -z "$_v" ] && { yellow "已取消"; return 0; }
+    case "$_k" in
+        ws_cdn_cf_host)       _legacy=ws_cdn_host ;;
+        ws_cdn_cf_pt)         _legacy=ws_cdn_pt ;;
+        ws_cdn_vmess_cf_host) _legacy=vmess_cdn_host ;;
+        ws_cdn_vmess_sni)     _legacy=vmess_cdn_sni ;;
+        ws_cdn_vmess_cf_pt)   _legacy=vmess_cdn_pt ;;
+        ws_cdn_vless_cf_host) _legacy=vless_cdn_host ;;
+        ws_cdn_vless_sni)     _legacy=vless_cdn_sni ;;
+        ws_cdn_vless_cf_pt)   _legacy=vless_cdn_pt ;;
+        ws_cdn_trojan_cf_host) _legacy=trojan_cdn_host ;;
+        ws_cdn_trojan_sni)     _legacy=trojan_cdn_sni ;;
+        ws_cdn_trojan_cf_pt)   _legacy=trojan_cdn_pt ;;
+        argo_cf_host)         _legacy=cdn_host ;;
+        argo_cf_pt)           _legacy=cdn_pt ;;
+    esac
+    # 修改/清除前快照当前文件与环境变量：refresh 失败时回滚，避免界面报失败但旧参数已被删改
+    local _old_new="" _had_new=0 _old_legacy="" _had_legacy=0 _had_env=0 _old_env=""
+    if [ -e "$SINGBOX_FOLDER_PATH/$_k" ]; then
+        _old_new="$(cat "$SINGBOX_FOLDER_PATH/$_k" 2> /dev/null)"
+        _had_new=1
+    fi
+    if [ -n "$_legacy" ] && [ -e "$SINGBOX_FOLDER_PATH/$_legacy" ]; then
+        _old_legacy="$(cat "$SINGBOX_FOLDER_PATH/$_legacy" 2> /dev/null)"
+        _had_legacy=1
+    fi
+    if eval "[ -n \"\${${_k}+x}\" ]"; then
+        _had_env=1
+        _old_env="${!_k}"
+    fi
+    _edit_proto_param_rollback() {
+        if [ "$_had_new" = "1" ]; then
+            sb_write_atomic "$SINGBOX_FOLDER_PATH/$_k" "$_old_new" > /dev/null 2>&1 || true
+        else
+            rm -f "$SINGBOX_FOLDER_PATH/$_k" 2> /dev/null || true
+        fi
+        if [ -n "$_legacy" ]; then
+            if [ "$_had_legacy" = "1" ]; then
+                sb_write_atomic "$SINGBOX_FOLDER_PATH/$_legacy" "$_old_legacy" > /dev/null 2>&1 || true
+            else
+                rm -f "$SINGBOX_FOLDER_PATH/$_legacy" 2> /dev/null || true
+            fi
+        fi
+        if [ "$_had_env" = "1" ]; then
+            export "$_k=$_old_env"
+        else
+            unset "$_k" 2> /dev/null || true
+        fi
+    }
     if [ "$_v" = "-" ]; then
         # 同时删除该键的旧名别名文件：ws_cdn_val 读不到新文件时会回退旧名，
         # 不清掉旧名的话界面显示“已清除”但实际仍在使用旧值
-        local _legacy=""
-        case "$_k" in
-            ws_cdn_cf_host)       _legacy=ws_cdn_host ;;
-            ws_cdn_cf_pt)         _legacy=ws_cdn_pt ;;
-            ws_cdn_vmess_cf_host) _legacy=vmess_cdn_host ;;
-            ws_cdn_vmess_sni)     _legacy=vmess_cdn_sni ;;
-            ws_cdn_vmess_cf_pt)   _legacy=vmess_cdn_pt ;;
-            ws_cdn_vless_cf_host) _legacy=vless_cdn_host ;;
-            ws_cdn_vless_sni)     _legacy=vless_cdn_sni ;;
-            ws_cdn_vless_cf_pt)   _legacy=vless_cdn_pt ;;
-            ws_cdn_trojan_cf_host) _legacy=trojan_cdn_host ;;
-            ws_cdn_trojan_sni)     _legacy=trojan_cdn_sni ;;
-            ws_cdn_trojan_cf_pt)   _legacy=trojan_cdn_pt ;;
-            argo_cf_host)         _legacy=cdn_host ;;
-            argo_cf_pt)           _legacy=cdn_pt ;;
-        esac
-        rm -f "$SINGBOX_FOLDER_PATH/$_k" 2> /dev/null || return 1
-        [ -n "$_legacy" ] && { rm -f "$SINGBOX_FOLDER_PATH/$_legacy" 2> /dev/null || return 1; }
+        if ! rm -f "$SINGBOX_FOLDER_PATH/$_k" 2> /dev/null; then
+            red "❌ 清除 ${_tip} 文件失败：$SINGBOX_FOLDER_PATH/$_k"; return 1
+        fi
+        if [ -n "$_legacy" ] && ! rm -f "$SINGBOX_FOLDER_PATH/$_legacy" 2> /dev/null; then
+            _edit_proto_param_rollback
+            red "❌ 清除 ${_tip} 旧文件名失败，已恢复原配置"; return 1
+        fi
         # 同步清掉同名环境变量（ws_cdn_val 环境变量优先，否则本次会话仍读旧值）
         unset "$_k" 2> /dev/null
         if ! refresh_sb_and_sub; then
-            red "❌ 已清除 ${_tip}，但节点/订阅刷新或服务重启失败，请检查上方提示/日志"
+            _edit_proto_param_rollback
+            red "❌ 已清除 ${_tip}，但节点/订阅刷新或服务重启失败，已恢复原配置，请检查上方提示/日志"
             return 1
         fi
         green "✅ 已清除 ${_tip}，该协议回退到共享值"
@@ -12161,7 +12208,8 @@ _edit_proto_param() {
     fi
     export "$_k=$_v"
     if ! refresh_sb_and_sub; then
-        red "❌ ${_tip} 已写入，但节点/订阅刷新或服务重启失败，请检查上方提示/日志"
+        _edit_proto_param_rollback
+        red "❌ ${_tip} 已写入，但节点/订阅刷新或服务重启失败，已恢复原配置，请检查上方提示/日志"
         return 1
     fi
     green "✅ ${_tip} 已修改为: ${_v}"
