@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================== 作者和版本信息 ==================
-VERSION="3.2.101(2026-12-22)"
+VERSION="3.2.102(2026-12-22)"
 AUTHOR="littleDoraemon"
 # ================== 作者和版本信息 结束 ==============
 
@@ -983,9 +983,9 @@ SB_URL="$SCRIPT_URL"
 
 _fetch() {
     if command -v curl >/dev/null 2>&1; then
-        curl -Ls --max-time 30 "\$1" 2>/dev/null || true
+        curl -fLs --max-time 30 "\$1" 2>/dev/null
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO- --timeout=30 "\$1" 2>/dev/null || true
+        wget -qO- --timeout=30 "\$1" 2>/dev/null
     else
         echo "ERROR: need curl or wget to fetch script." >&2
         echo "Debian/Ubuntu: apt update && apt install -y curl" >&2
@@ -1012,6 +1012,13 @@ _verify_and_run() {
     # \${SB_FOLDER} 必须转义：不转义会在生成 wrapper 时被展开成相对路径 "doraemon/…"
     _tmp="\$(mktemp "\${SB_FOLDER}/.sb-online.XXXXXX" 2>/dev/null || mktemp)"
     printf '%s\n' "\$_body" > "\$_tmp"
+    # 拉取内容可能被网络截断：落盘后先做语法检查并确认脚本末尾存在 main 调用，
+    # 避免只校验到开头的 VERSION 就执行半截脚本
+    if ! bash -n "\$_tmp" 2>/dev/null || ! grep -q '^main ' "\$_tmp" 2>/dev/null; then
+        rm -f -- "\$_tmp" 2>/dev/null
+        echo "ERROR: 拉取的脚本内容不完整或语法异常（网络截断/错误页），已中止" >&2
+        exit 1
+    fi
     chmod +x "\$_tmp" 2>/dev/null || true
     # 用 trap 清理临时文件：原来的 exec 会把本进程替换掉，临时文件（约 300KB）永远留在磁盘上
     # 注意：EXIT trap 执行时函数局部变量已失效，必须把路径在注册时展开进 trap 字符串
@@ -1024,7 +1031,7 @@ if [ -s "\$SB_FOLDER/${SB_SCRIPT_NAME}" ]; then
     exec bash "\$SB_FOLDER/${SB_SCRIPT_NAME}" "\$@"
 fi
 
-_body="\$(_fetch "\$SB_URL")"
+_body="\$(_fetch "\$SB_URL" || true)"
 [ -z "\$_body" ] && {
     echo "ERROR: 无法拉取在线脚本（网络错误），已中止" >&2
     exit 1
@@ -1523,7 +1530,18 @@ install_nginx_pkg() {
             rm -f "$tmp" 2> /dev/null
             yellow "    下载源: $_url (第 ${_attempt} 次)"
             (curl -fLo "$tmp" -# --connect-timeout 5 --max-time 120 --retry 2 --retry-delay 2 --retry-all-errors "$_url") \
-                || (wget -O "$tmp" --tries=2 --timeout=120 --dns-timeout=5 --read-timeout=60 "$_url")
+                || {
+                    if command -v wget > /dev/null 2>&1; then
+                        # --dns-timeout/--read-timeout 为 GNU wget 专有参数，BusyBox wget 会直接报错
+                        if wget --version 2> /dev/null | grep -q 'GNU Wget'; then
+                            wget -O "$tmp" --tries=2 --timeout=120 --dns-timeout=5 --read-timeout=60 "$_url"
+                        else
+                            wget -O "$tmp" --tries=2 --timeout=120 "$_url"
+                        fi
+                    else
+                        false
+                    fi
+                }
 
             if [ ! -s "$tmp" ]; then
                 _last_err="下载文件为空"
@@ -1932,12 +1950,25 @@ declare -A SB_TAKEN_PORTS=()
 # 避免 rand_port 每次候选都重新 fork ss -ltn / ss -uln 子进程
 declare -A SB_SYS_PORTS=()
 
+# 判断两个端口值是否相同（忽略前导零，如 08080 == 8080）
+_ports_equal() {
+    local _a="${1:-}" _b="${2:-}"
+    case "$_a" in '' | *[!0-9]*) return 1 ;; esac
+    case "$_b" in '' | *[!0-9]*) return 1 ;; esac
+    [ "${#_a}" -le 5 ] || return 1
+    [ "${#_b}" -le 5 ] || return 1
+    [ "$((10#$_a))" -eq "$((10#$_b))" ]
+}
+
 # 登记一个端口为“已占用”（幂等；非法/越界端口忽略）
 sb_take_port() {
     local p="$1"
     [ -z "$p" ] && return 0
     # 只接受有效端口号（1-65535）
-    printf '%s' "$p" | grep -qE '^[0-9]+$' || return 0
+    case "$p" in *[!0-9]*) return 0 ;; esac
+    [ "${#p}" -le 5 ] || return 0
+    # 归一化十进制：08080 与 8080 视为同一端口，否则随机分配会重复
+    p=$((10#$p))
     { [ "$p" -ge 1 ] && [ "$p" -le 65535 ]; } || return 0
     # 幂等：已登记直接返回
     [ -n "${SB_TAKEN_PORTS[$p]+x}" ] && return 0
@@ -1949,6 +1980,9 @@ sb_take_port() {
 sb_port_taken() {
     local p="$1"
     [ -n "$p" ] || return 1
+    case "$p" in *[!0-9]*) return 1 ;; esac
+    [ "${#p}" -le 5 ] || return 1
+    p=$((10#$p))
     # +x：只要键存在即命中（值是 1，此处恒真判断用键是否存在）
     [ -n "${SB_TAKEN_PORTS[$p]+x}" ]
 }
@@ -2400,7 +2434,7 @@ apply_socks5_whitelist() {
     [ -z "$port_socks5" ] && return 0
 
     # 逐个 IP 添加 ACCEPT 规则（非法格式跳过并警告）
-    local _has_rule=false _valid_ip=false
+    local _has_rule=false _valid_ip=false _acc_fail=0 ip
     local OLD_IFS="$IFS"
     IFS=','
     for ip in $ips_raw; do
@@ -2416,16 +2450,30 @@ apply_socks5_whitelist() {
         if printf '%s' "$ip" | grep -q ':'; then
             # IPv6 → ip6tables
             if command -v ip6tables > /dev/null 2>&1; then
-                ip6tables -A INPUT -p tcp --dport "$port_socks5" -s "$ip" -j ACCEPT -m comment --comment "$IPTABLES_COMMENT_SOCKS5" 2>/dev/null && _has_rule=true
+                if ip6tables -A INPUT -p tcp --dport "$port_socks5" -s "$ip" -j ACCEPT -m comment --comment "$IPTABLES_COMMENT_SOCKS5" 2>/dev/null; then
+                    _has_rule=true
+                else
+                    _acc_fail=1
+                fi
             fi
         else
             # IPv4 → iptables
             if command -v iptables > /dev/null 2>&1; then
-                iptables -A INPUT -p tcp --dport "$port_socks5" -s "$ip" -j ACCEPT -m comment --comment "$IPTABLES_COMMENT_SOCKS5" 2>/dev/null && _has_rule=true
+                if iptables -A INPUT -p tcp --dport "$port_socks5" -s "$ip" -j ACCEPT -m comment --comment "$IPTABLES_COMMENT_SOCKS5" 2>/dev/null; then
+                    _has_rule=true
+                else
+                    _acc_fail=1
+                fi
             fi
         fi
     done
     IFS="$OLD_IFS"
+
+    # 任一白名单 ACCEPT 规则写失败时不能再追加默认 DROP：否则被放行的 IP 也可能一起被拦
+    if [ "$_acc_fail" = "1" ]; then
+        red "❗ 白名单允许规则(ACCEPT)写入失败，未追加默认拦截规则（socks5 仍可能对所有 IP 开放）"
+        return 1
+    fi
 
     # 有白名单 ACCEPT 规则才添加默认 DROP（拦截其余所有 IP）；DROP 写失败不能报成功
     if $_has_rule; then
@@ -2554,10 +2602,11 @@ prepare_argo_credentials() {
             if ! printf '%s' "$auth" | jq -e '
                 type == "object"
                 and (.TunnelSecret | type == "string")
+                and ((.TunnelSecret | length) > 0)
                 and (.TunnelID | type == "string")
                 and ((.TunnelID | length) > 0)
             ' > /dev/null 2>&1; then
-                red "❌ Argo JSON 凭据不是完整合法 JSON，或缺少 TunnelSecret / TunnelID，原凭据未改动"
+                red "❌ Argo JSON 凭据不是完整合法 JSON，或缺少非空的 TunnelSecret / TunnelID，原凭据未改动"
                 return 1
             fi
             tunnel_id="$(printf '%s' "$auth" | jq -r '.TunnelID // empty' 2> /dev/null)"
@@ -3288,22 +3337,20 @@ insuuid() {
             red "❌ 生成 uuid 失败或结果非法：${uuid:-空}" >&2
             return 1
         fi
-        if ! printf '%s\n' "$uuid" > "$_ufile" 2> /dev/null; then
+        if ! sb_write_atomic "$_ufile" "$uuid" 600; then
             red "❌ 写入 uuid 文件失败：${_ufile}" >&2
             return 1
         fi
-        chmod 600 "$_ufile" 2> /dev/null || true
     elif [ -n "$uuid" ]; then
         # 防注入：uuid 会拼进 nginx location 路径 / 订阅地址 / sb.json
         if ! _uuid_is_valid "$uuid"; then
             red "❌ uuid 非法（需为标准 UUID 或 32 位十六进制，且不含空白/换行）：${uuid}" >&2
             return 1
         fi
-        if ! printf '%s\n' "$uuid" > "$_ufile" 2> /dev/null; then
+        if ! sb_write_atomic "$_ufile" "$uuid" 600; then
             red "❌ 写入 uuid 文件失败：${_ufile}" >&2
             return 1
         fi
-        chmod 600 "$_ufile" 2> /dev/null || true
     fi
     uuid="$(tr -d '\r\n' < "$_ufile" 2> /dev/null)"
     if [ -z "$uuid" ] || ! _uuid_is_valid "$uuid"; then
@@ -3421,6 +3468,7 @@ derive_reality_public_key() {
 
         local tmp_dir="$SINGBOX_FOLDER_PATH/.tmp_reality"
         mkdir -p "$tmp_dir" 2> /dev/null
+        chmod 700 "$tmp_dir" 2> /dev/null || true
 
         # base64url -> base64 (字符集替换)
         local b64
@@ -3572,7 +3620,10 @@ init_reality_keypair() {
         if [ -n "$file_priv" ] && [ "$file_priv" = "$priv" ] && [ -n "$file_pub" ]; then
             local _dpub=""
             _dpub="$(derive_reality_public_key "$priv" 2> /dev/null)" || _dpub=""
-            if [ -n "$_dpub" ] && [ "$_dpub" != "$file_pub" ]; then
+            if [ -z "$_dpub" ]; then
+                yellow "⚠️ reality.key 中的私钥无法推导公钥（文件损坏），已重新生成 keypair"
+                _need_gen=1
+            elif [ "$_dpub" != "$file_pub" ]; then
                 yellow "⚠️ reality.key 中的 PublicKey 与 PrivateKey 不匹配，已按私钥重新推导并修正"
                 pub="$_dpub"
             else
@@ -3598,7 +3649,10 @@ init_reality_keypair() {
         if [ -n "$file_pub" ]; then
             local _dpub=""
             _dpub="$(derive_reality_public_key "$file_priv" 2> /dev/null)" || _dpub=""
-            if [ -n "$_dpub" ] && [ "$_dpub" != "$file_pub" ]; then
+            if [ -z "$_dpub" ]; then
+                yellow "⚠️ 检测到 reality.key 中的私钥无法推导公钥（文件损坏），已重新生成 keypair"
+                _need_gen=1
+            elif [ "$_dpub" != "$file_pub" ]; then
                 yellow "⚠️ reality.key 中的 PublicKey 与 PrivateKey 不匹配，已按私钥重新推导并修正"
                 priv="$file_priv"
                 pub="$_dpub"
@@ -3681,8 +3735,8 @@ gen_self_signed_cert() {
     fi
 
     mkdir -p "$(dirname "$key_path")" 2> /dev/null || return 1
-    # P-256 证书即可
-    if ! openssl ecparam -genkey -name prime256v1 -out "$key_path" > /dev/null 2>&1; then
+    # P-256 证书即可（私钥从创建起就用 umask 077，避免 chmod 前被其他本地用户读取）
+    if ! ( umask 077; openssl ecparam -genkey -name prime256v1 -out "$key_path" ) > /dev/null 2>&1; then
         rm -f "$key_path" 2> /dev/null
         return 1
     fi
@@ -3723,6 +3777,8 @@ sbj_save() {
     local _tmp="${1:-}" _sbj="$SINGBOX_FOLDER_PATH/sb.json"
     [ -s "$_tmp" ] || return 1
     jq empty "$_tmp" > /dev/null 2>&1 || return 1
+    # 先收紧临时文件权限再 mv，避免 sb.json 落盘瞬间按默认 umask 成为可读文件
+    chmod 600 "$_tmp" 2>/dev/null || true
     mv -f "$_tmp" "$_sbj" || return 1
     chmod 600 "$_sbj" 2>/dev/null || true
     return 0
@@ -4687,8 +4743,12 @@ crontab_dump_to() {
     if [ "$_rc" -eq 0 ]; then
         return 0
     fi
+    # 兼容不同 crontab 实现的「用户还没有 crontab」文案：
+    #   Debian/cron:  no crontab for root
+    #   BusyBox(Alpine): crontab: can't open 'root': No such file or directory
+    # 不能把其它 can't open（如权限不足）也当成空 crontab，否则会覆盖用户原有任务。
     case "$_err" in
-        *"no crontab for"* | *"no crontab"*)
+        *"no crontab for"* | *"no crontab"* | *"can't open"*"No such file or directory"*)
             : > "$_dest" 2> /dev/null || return 1
             return 0
             ;;
@@ -5502,7 +5562,7 @@ setup_nginx_subscribe() {
     argo_port="$(_eff_argo_pt)"
 
     # ✅端口相同会导致 nginx listen 冲突（先校验再落盘，否则冲突时脏端口被持久化）
-    if [ "$port" = "$argo_port" ]; then
+    if _ports_equal "$port" "$argo_port"; then
         red "❌ nginx_pt($port) 和 argo_pt($argo_port) 不能相同，否则 Nginx 监听冲突"
         return 1
     fi
@@ -6690,13 +6750,24 @@ ensure_nginx_if_needed() {
     fi
 
     # ✅ 不需要 nginx：既不安装，也不启动；若旧配置的沙箱 nginx 还在跑则停掉，
-    #    避免旧的 /sub/<uuid> 入口继续对外暴露
+    #    同时清理旧订阅文件/配置并取消开机自启，避免旧的 /sub/<uuid> 入口在重启后重新暴露
     if ! $need_nginx; then
         if [ -x "$SB_NGINX_BIN" ] && sb_nginx_running; then
             yellow "ℹ️ subscribe 未开启且未启用 Argo 和 ws_cdn，停止沙箱 Nginx（旧订阅入口不再可用）"
-            nginx_stop > /dev/null 2>&1 || true
+            if ! nginx_stop > /dev/null 2>&1; then
+                red "❌ 需要停用沙箱 Nginx，但停止失败（旧订阅入口可能仍可用），请检查 $SB_NGINX_DIR/logs/error.log"
+                return 1
+            fi
         else
             purple "ℹ️ subscribe 未开启且未启用 Argo 和 ws_cdn，跳过 Nginx 安装/配置/启动"
+        fi
+        rm -f "$SB_NGINX_SUB_CONF" "$SB_NGINX_PID" /var/www/singbox/sub.txt 2> /dev/null || true
+        if _sb_nginx_unit_exists; then
+            if has_systemd; then
+                systemctl disable "$SB_NGINX_SVC" > /dev/null 2>&1 || true
+            elif command -v rc-update > /dev/null 2>&1; then
+                rc-update del "$SB_NGINX_SVC" default > /dev/null 2>&1 || true
+            fi
         fi
         return 0
     fi
@@ -7716,8 +7787,14 @@ _update_subscription_file_body() {
     else
         purple "📌  subscribe = false ⛔（订阅未开启）"
         # 关闭订阅后清掉旧订阅文件，避免旧 /sub/<uuid> 链接仍能拉到节点凭据
-        rm -f /var/www/singbox/sub.txt 2> /dev/null || : > /var/www/singbox/sub.txt 2> /dev/null || true
-        return 0
+        if rm -f /var/www/singbox/sub.txt 2> /dev/null; then
+            return 0
+        fi
+        if : > /var/www/singbox/sub.txt 2> /dev/null; then
+            return 0
+        fi
+        red "❌ 关闭订阅后清除旧订阅文件失败：/var/www/singbox/sub.txt" >&2
+        return 1
     fi
 
     local out="/var/www/singbox/sub.txt"
@@ -10333,33 +10410,38 @@ menu_reload_proto_flags() {
 }
 
 # 读取端口；空则返回空（表示随机生成）
+# 用法：menu_ask_port <协议名> <默认值，空=随机> [结果变量名]
+# ⚠️ 推荐传结果变量名：若用 $(menu_ask_port ...) 子壳调用，里面 rand_port/sb_take_port
+#    的端口登记不会回写父进程，连续多次随机可能分配到重复端口。
 menu_ask_port() {
-    local _proto="$1" _def="$2" _in="" _rp=""
+    local _proto="$1" _def="$2" _outvar="${3:-}" _in="" _rp=""
     while true; do
         reading "  请输入 ${_proto} 监听端口 (回车=${_def:-随机}): " _in
         if [ -z "$_in" ]; then
             if [ -n "$_def" ]; then
-                green "  ↳ ${_proto} 端口: ${_def} (默认)" >&2
-                echo "" >&2
-                echo "$_def"
+                _rp="$_def"
+                green "  ↳ ${_proto} 端口: ${_rp} (默认)" >&2
             else
                 rand_port _rp
                 green "  ↳ ${_proto} 端口: ${_rp} (随机)" >&2
-                echo "" >&2
-                echo "$_rp"
             fi
-            return 0
+            break
         fi
         if [[ "$_in" =~ ^[0-9]+$ ]] && _is_choice_int_in_range "$_in" 1 65535; then
-            _in=$((10#$_in))
-            green "  ↳ ${_proto} 端口: ${_in}" >&2
-            echo "" >&2
-            echo "$_in"
-            return 0
+            _rp="$((10#$_in))"
+            green "  ↳ ${_proto} 端口: ${_rp}" >&2
+            break
         fi
         red "  ❌ 端口无效 (1-65535)，请重新输入" >&2
-        echo "" >&2
     done
+    echo "" >&2
+    sb_take_port "$_rp"
+    if [ -n "$_outvar" ]; then
+        printf -v "$_outvar" '%s' "$_rp"
+    else
+        printf '%s\n' "$_rp"
+    fi
+    return 0
 }
 
 # 交互收集安装参数并设置环境变量
@@ -10754,14 +10836,14 @@ menu_collect_install() {
         [ -n "$vmag" ] && green "  ↳ Argo (vmess/trojan/vless) 本地回源端口：自动随机（不接受外部指定）"
         for _sel in vlr hyp tup anyp soc; do
             case "$_sel" in
-                vlr)  [ -n "$vlr" ]  && export vlrt="$(menu_ask_port "VLESS-Reality")" ;;
-                hyp)  [ -n "$hyp" ]  && export hypt="$(menu_ask_port "Hysteria2")" ;;
-                tup)  [ -n "$tup" ]  && export tupt="$(menu_ask_port "TUIC")" ;;
-                anyp) [ -n "$anyp" ] && export anypt="$(menu_ask_port "AnyTLS")" ;;
-                soc)  [ -n "$socksp" ] && export socks5pt="$(menu_ask_port "Socks5")" ;;
+                vlr)  [ -n "$vlr" ]  && { menu_ask_port "VLESS-Reality" "" vlrt; export vlrt; } ;;
+                hyp)  [ -n "$hyp" ]  && { menu_ask_port "Hysteria2" "" hypt; export hypt; } ;;
+                tup)  [ -n "$tup" ]  && { menu_ask_port "TUIC" "" tupt; export tupt; } ;;
+                anyp) [ -n "$anyp" ] && { menu_ask_port "AnyTLS" "" anypt; export anypt; } ;;
+                soc)  [ -n "$socksp" ] && { menu_ask_port "Socks5" "" socks5pt; export socks5pt; } ;;
             esac
         done
-        [ -n "$vmag" ] && { export argo_pt="$(menu_ask_port "Argo" 8001)"; _SB_ENV_ARGO_PT=1; }
+        [ -n "$vmag" ] && { menu_ask_port "Argo" 8001 argo_pt; export argo_pt; _SB_ENV_ARGO_PT=1; }
     else
         green "  ↳ 端口: 全部随机生成"
         # Argo 三协议本地回源端口不接受外部指定，一律随机；仅直连协议走随机
@@ -11062,7 +11144,8 @@ menu_collect_install() {
     if [ "$_ans" = "y" ] || [ "$_ans" = "Y" ]; then
         export subscribe=true
         green "  ↳ 订阅: 开启"
-        export nginx_pt="$(menu_ask_port "订阅 (Nginx)" "$NGINX_DEFAULT_PORT")"
+        menu_ask_port "订阅 (Nginx)" "$NGINX_DEFAULT_PORT" nginx_pt
+        export nginx_pt
         _SB_ENV_NGINX_PT=1
         green "  ↳ 订阅端口: ${nginx_pt}"
         # 订阅地址域名：由脚本按预定规则自动计算（固定 Argo → WS-CDN 回源域名 → 临时 Argo → http://IP）；
@@ -11079,7 +11162,8 @@ menu_collect_install() {
         echo ""
         purple "===== 回源 Nginx 端口 ====="
         yellow "  未开启订阅，但 Argo / WS-CDN 回源仍需 nginx 反代"
-        export nginx_pt="$(menu_ask_port "回源 Nginx" "$NGINX_DEFAULT_PORT")"
+        menu_ask_port "回源 Nginx" "$NGINX_DEFAULT_PORT" nginx_pt
+        export nginx_pt
         _SB_ENV_NGINX_PT=1
         green "  ↳ Nginx 回源端口: ${nginx_pt}"
     fi
@@ -11217,7 +11301,7 @@ interactive_reinstall() {
     check_port_conflicts_or_exit authoritative
     _SB_INSTALL_CMD="rep"
     _reinstall_menu_flow() {
-        cleandel
+        cleandel || return 1
         install_step || return 1
         green "✅ 覆盖式安装完成！"
         sleep 2
@@ -11318,13 +11402,14 @@ is_valid_port() {
 _sb_port_used_by_protocol() {
     local _p="$1" _f _v
     case "$_p" in '' | *[!0-9]*) return 1 ;; esac
+    _p=$((10#$_p))
     for _f in "$SINGBOX_FOLDER_PATH"/port_* "$SINGBOX_FOLDER_PATH/argoport"; do
         [ -s "$_f" ] || continue
         _v="$(tr -d '\r\n' < "$_f" 2> /dev/null)"
-        [ "$_v" = "$_p" ] && return 0
+        _ports_equal "$_v" "$_p" && return 0
     done
     if [ -s "$SINGBOX_FOLDER_PATH/sb.json" ] && command -v jq > /dev/null 2>&1; then
-        jq -e --arg p "$_p" 'any(.inbounds[]?; (.listen_port | tostring) == $p)' \
+        jq -e --arg p "$_p" 'any(.inbounds[]?; (.listen_port // 0) == ($p | tonumber))' \
             "$SINGBOX_FOLDER_PATH/sb.json" > /dev/null 2>&1 && return 0
     fi
     return 1
@@ -11434,21 +11519,21 @@ edit_ports_menu() {
             [ "$_chk_file" = "$_file" ] && continue
             [ -s "$SINGBOX_FOLDER_PATH/$_chk_file" ] || continue
             _chk_val="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/$_chk_file" 2> /dev/null)"
-            [ -n "$_chk_val" ] && [ "$_chk_val" = "$_port" ] && { _conflict="$_chk_file"; break; }
+            [ -n "$_chk_val" ] && _ports_equal "$_chk_val" "$_port" && { _conflict="$_chk_file"; break; }
         done
         if [ -z "$_conflict" ] && [ "$_sel" != "8" ]; then
             if [ -x "$SB_NGINX_BIN" ] || [ -s "$SINGBOX_FOLDER_PATH/nginx_port" ] || [ -s "$SINGBOX_FOLDER_PATH/subscribe" ]; then
                 _chk_val="$(_eff_nginx_pt)"
-                [ "$_chk_val" = "$_port" ] && _conflict="订阅/Nginx 端口"
+                _ports_equal "$_chk_val" "$_port" && _conflict="订阅/Nginx 端口"
             fi
             if [ -z "$_conflict" ] && [ -x "$SB_NGINX_BIN" ]; then
                 _chk_val="$(_eff_argo_pt)"
-                [ "$_chk_val" = "$_port" ] && _conflict="Argo 端口"
+                _ports_equal "$_chk_val" "$_port" && _conflict="Argo 端口"
             fi
         elif [ -z "$_conflict" ] && [ "$_sel" = "8" ]; then
             if [ -x "$SB_NGINX_BIN" ] || [ -s "$SINGBOX_FOLDER_PATH/nginx_port" ] || [ -s "$SINGBOX_FOLDER_PATH/subscribe" ]; then
                 _chk_val="$(_eff_nginx_pt)"
-                [ "$_chk_val" = "$_port" ] && _conflict="订阅/Nginx 端口"
+                _ports_equal "$_chk_val" "$_port" && _conflict="订阅/Nginx 端口"
             fi
         fi
         if [ -n "$_conflict" ]; then
@@ -11581,11 +11666,11 @@ edit_ports_menu() {
 # 流程：询问 Nginx 端口 → 写 subscribe 落盘 → 安装/配置并启动沙箱 Nginx → 刷新防火墙 → 生成订阅文件
 _enable_subscription() {
     local _np _ap _old_np _old_sub _was_running=0
-    _np="$(menu_ask_port "订阅 (Nginx)" "$NGINX_DEFAULT_PORT")"
+    menu_ask_port "订阅 (Nginx)" "$NGINX_DEFAULT_PORT" _np
     [ -n "$_np" ] || return 1
     # nginx_pt 与 argo_pt 不能相同，否则监听冲突（用生效值：argoport 文件可能还不存在）
     _ap="$(_eff_argo_pt)"
-    if [ -n "$_ap" ] && [ "$_np" = "$_ap" ]; then
+    if [ -n "$_ap" ] && _ports_equal "$_np" "$_ap"; then
         red "❌ 订阅端口不能与 Argo 端口 (${_ap}) 相同，请重新选择"
         return 1
     fi
@@ -11679,7 +11764,7 @@ edit_subscription_menu() {
                     NEW_PORT=""
                     ask_new_port "订阅 (Nginx)" || { menu_pause; continue; }
                     _np="$NEW_PORT"
-                    if [ "$_np" = "$(_eff_argo_pt)" ] || _sb_port_used_by_protocol "$_np"; then
+                    if _ports_equal "$_np" "$(_eff_argo_pt)" || _sb_port_used_by_protocol "$_np"; then
                         red "❌ 订阅端口 ${_np} 已被 Argo 或 sing-box 入站占用，未修改"
                         menu_pause
                         continue
@@ -11770,7 +11855,11 @@ edit_subscription_menu() {
                     continue
                 fi
                 # 关闭订阅后清掉旧 sub.txt，避免旧订阅链接仍可读取节点凭据
-                update_subscription_file > /dev/null 2>&1 || true
+                if ! update_subscription_file > /dev/null 2>&1; then
+                    red "❌ 订阅已关闭，但清除旧订阅文件失败，请检查 /var/www/singbox/sub.txt 权限"
+                    menu_pause
+                    continue
+                fi
                 green "✅ 取消节点订阅操作已完成！订阅已关闭。"
                 menu_pause
                 ;;
@@ -12059,18 +12148,21 @@ edit_snis_menu() {
                 if ! is_valid_domain "$_val"; then
                     red "❌ 伪装域名必须是合法域名"; menu_pause; continue
                 fi
+                # 先写 any_sni 文件（失败则不动 sb.json），再改 sb.json；sb.json 失败时回滚文件
+                local _old_any="" _had_any=0
+                [ -s "$SINGBOX_FOLDER_PATH/any_sni" ] && { _old_any="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/any_sni" 2> /dev/null)"; _had_any=1; }
+                if ! sb_write_atomic "$SINGBOX_FOLDER_PATH/any_sni" "$_val"; then
+                    red "❌ 写入 any_sni 文件失败，AnyTLS 伪装域名未修改"; menu_pause; continue
+                fi
                 if [ -s "$SINGBOX_FOLDER_PATH/sb.json" ]; then
                     if ! jq --arg v "$_val" '(.inbounds[]? | select(.tag == "anytls-sb")) .tls.server_name = $v' \
                         "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
                         || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
                         rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+                        if [ "$_had_any" = "1" ]; then sb_write_atomic "$SINGBOX_FOLDER_PATH/any_sni" "$_old_any" > /dev/null 2>&1 || true; else rm -f "$SINGBOX_FOLDER_PATH/any_sni" 2> /dev/null || true; fi
                         red "❌ 写入 sb.json 失败，AnyTLS 伪装域名未修改"
                         menu_pause; continue
                     fi
-                fi
-                if ! sb_write_atomic "$SINGBOX_FOLDER_PATH/any_sni" "$_val"; then
-                    red "❌ 写入 any_sni 文件失败，AnyTLS 伪装域名配置可能不一致，请重新执行 sb ins 修复"
-                    menu_pause; continue
                 fi
                 export any_sni="$_val"
                 if ! refresh_sb_and_sub; then
@@ -12853,8 +12945,8 @@ edit_socks5_whitelist_menu() {
         case "$_ch" in
             0) return ;;
             1)
-                if [ -s "$SINGBOX_FOLDER_PATH/socks5_ips" ] && [ -n "$(cat "$SINGBOX_FOLDER_PATH/socks5_ips" | tr -d '\r\n')" ]; then
-                    _wl_bad="$(_socks5_invalid_ip_list "$(cat "$SINGBOX_FOLDER_PATH/socks5_ips" 2>/dev/null)")"
+                if [ -s "$SINGBOX_FOLDER_PATH/socks5_ips" ] && [ -n "$_wl_ips" ]; then
+                    _wl_bad="$(_socks5_invalid_ip_list "$_wl_ips")"
                     if [ -n "$_wl_bad" ]; then
                         red "❌ 当前白名单 IP 列表含非法项：${_wl_bad}，未开启白名单"
                         yellow "   请先在「3) 修改白名单IP列表」中修正"
@@ -12914,9 +13006,9 @@ edit_socks5_whitelist_menu() {
                 yellow "留空则清除所有白名单IP"
                 local _input=""
                 reading "白名单IP: " _input
+                # 先归一化：纯空白输入应视为「清空」，不能落盘成空列表却把白名单开关置为 true
+                _input="$(_socks5_norm_ips "$_input")"
                 if [ -n "$_input" ]; then
-                    # 统一分隔符（逗号/空格/制表符/换行）后再校验与保存
-                    _input="$(_socks5_norm_ips "$_input")"
                     _wl_bad="$(_socks5_invalid_ip_list "$_input")"
                     if [ -n "$_wl_bad" ]; then
                         red "❌ 白名单 IP 格式非法：${_wl_bad}（支持 IPv4/IPv6 与 CIDR），未保存"
@@ -12964,9 +13056,9 @@ edit_socks5_whitelist_menu() {
                 ;;
             4)
                 echo ""
-                if [ -s "$SINGBOX_FOLDER_PATH/socks5_ips" ] && [ -n "$(cat "$SINGBOX_FOLDER_PATH/socks5_ips" | tr -d '\r\n')" ]; then
+                if [ -s "$SINGBOX_FOLDER_PATH/socks5_ips" ] && [ -n "$_wl_ips" ]; then
                     green "当前白名单IP列表："
-                    cat "$SINGBOX_FOLDER_PATH/socks5_ips" | tr ',' '\n' | while read -r _ip; do
+                    printf '%s\n' "$_wl_ips" | tr ',' '\n' | while read -r _ip; do
                         [ -n "$_ip" ] && green "  - $_ip"
                     done
                 else
@@ -13274,7 +13366,7 @@ _rotate_reality_keypair() {
         if [ "$_sbak_created" = "1" ]; then mv -f "$_sbak" "$_sidf" 2> /dev/null || true; else rm -f "$_sidf" 2> /dev/null; fi
     }
     local _tk="${_keyf}.tmp.$$" _ts="${_sidf}.tmp.$$"
-    if ! printf "PrivateKey: %s\nPublicKey: %s\n" "$_priv" "$_pub" > "$_tk" 2> /dev/null \
+    if ! ( umask 077; printf "PrivateKey: %s\nPublicKey: %s\n" "$_priv" "$_pub" > "$_tk" 2> /dev/null ) \
         || ! chmod 600 "$_tk" 2> /dev/null \
         || ! printf '%s\n' "$_sid" > "$_ts" 2> /dev/null; then
         rm -f "$_tk" "$_ts" "$_tmpj" "$_kbak" "$_sbak" 2> /dev/null
@@ -15698,8 +15790,12 @@ submerge_report() {
         green "📤 正在上报：机器=${_mach} 来源=${_src} 节点=${_cnt} 条"
     fi
     # 通过 @文件 传给 curl，避免大节点列表的 base64 超过 argv 长度上限（E2BIG）被误报为网络失败
-    _code="$(curl -sS -m 20 -o "$_body" -w '%{http_code}' -X POST "$_url" \
-        -H "Authorization: Bearer ${_tok}" \
+    # Bearer token 走 curl 配置文件（stdin），不放进命令行参数，避免 ps / /proc/<pid>/cmdline 泄露
+    local _tok_clean="" _auth_cfg=""
+    _tok_clean="$(printf '%s' "$_tok" | tr -d '\r\n')"
+    _auth_cfg="$(printf '%s' "$_tok_clean" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    _code="$(printf 'header = "Authorization: Bearer %s"\n' "$_auth_cfg" \
+        | curl -sS -m 20 -o "$_body" -w '%{http_code}' -K - -X POST "$_url" \
         -H "Content-Type: text/plain" \
         --data-binary "@${_payload}" 2> /dev/null)"
     rm -f "$_payload" 2> /dev/null || true
@@ -15837,7 +15933,10 @@ submerge_cancel_word() {
 # 清空上报配置/状态，并移除当前进程里的 REPORT_* 环境变量覆盖
 # （否则下一次 submerge_load 会把环境变量重新写回配置文件，导致“清空”无效）
 _submerge_clear_all() {
-    rm -f "$SUBMERGE_CONF" "$SUBMERGE_STATE" 2> /dev/null
+    if ! rm -f "$SUBMERGE_CONF" "$SUBMERGE_STATE" 2> /dev/null; then
+        red "❌ 清除上报配置文件失败：$SUBMERGE_CONF / $SUBMERGE_STATE"
+        return 1
+    fi
     unset REPORT_BASE REPORT_TOKEN REPORT_MACHINE REPORT_SOURCE REPORT_FLAG REPORT_EXCLUDE REPORT_CLEAR 2> /dev/null || true
     SUBMERGE_BASE=""
     SUBMERGE_TOKEN=""
@@ -15886,8 +15985,11 @@ submerge_configure() {
             1)
                 reading "  新的上报地址（回车保持；输入 - 清空全部配置）[${SUBMERGE_BASE:-未配置}]: " _in
                 if [ "$_in" = "-" ]; then
-                    _submerge_clear_all
-                    green "✅ 已清除上报配置与上报状态"
+                    if _submerge_clear_all; then
+                        green "✅ 已清除上报配置与上报状态"
+                    else
+                        red "❌ 清除上报配置失败"
+                    fi
                     menu_pause
                     continue
                 fi
@@ -15898,7 +16000,10 @@ submerge_configure() {
                 fi
                 if [ -n "$_in" ]; then
                     SUBMERGE_BASE="$(submerge_norm_base "$_in")"
-                    submerge_conf_set SUBMERGE_BASE "$SUBMERGE_BASE"
+                    if ! submerge_conf_set SUBMERGE_BASE "$SUBMERGE_BASE"; then
+                        red "❌ 写入上报地址失败：$SUBMERGE_CONF"
+                        menu_pause; continue
+                    fi
                     unset REPORT_BASE 2> /dev/null || true
                     green "✅ 上报地址已更新：${SUBMERGE_BASE}"
                 else
@@ -15914,8 +16019,11 @@ submerge_configure() {
                     continue
                 fi
                 if [ -n "$_in" ]; then
+                    if ! submerge_conf_set SUBMERGE_TOKEN "$_in"; then
+                        red "❌ 写入上报凭证失败：$SUBMERGE_CONF"
+                        menu_pause; continue
+                    fi
                     SUBMERGE_TOKEN="$_in"
-                    submerge_conf_set SUBMERGE_TOKEN "$_in"
                     unset REPORT_TOKEN 2> /dev/null || true
                     green "✅ 上报凭证已更新"
                 else
@@ -15931,8 +16039,11 @@ submerge_configure() {
                     continue
                 fi
                 if [ -n "$_in" ]; then
+                    if ! submerge_conf_set SUBMERGE_MACHINE "$_in"; then
+                        red "❌ 写入机器名失败：$SUBMERGE_CONF"
+                        menu_pause; continue
+                    fi
                     SUBMERGE_MACHINE="$_in"
-                    submerge_conf_set SUBMERGE_MACHINE "$_in"
                     unset REPORT_MACHINE 2> /dev/null || true
                     green "✅ 机器名已更新：${_in}"
                 else
@@ -15948,13 +16059,19 @@ submerge_configure() {
                     continue
                 fi
                 if [ "$_in" = "-" ]; then
+                    if ! submerge_conf_set SUBMERGE_SOURCE ""; then
+                        red "❌ 清除上报来源失败：$SUBMERGE_CONF"
+                        menu_pause; continue
+                    fi
                     SUBMERGE_SOURCE=""
-                    submerge_conf_set SUBMERGE_SOURCE ""
                     unset REPORT_SOURCE 2> /dev/null || true
                     green "✅ 来源已恢复为默认"
                 elif [ -n "$_in" ]; then
+                    if ! submerge_conf_set SUBMERGE_SOURCE "$_in"; then
+                        red "❌ 写入上报来源失败：$SUBMERGE_CONF"
+                        menu_pause; continue
+                    fi
                     SUBMERGE_SOURCE="$_in"
-                    submerge_conf_set SUBMERGE_SOURCE "$_in"
                     unset REPORT_SOURCE 2> /dev/null || true
                     green "✅ 来源已更新：${_in}"
                 else
@@ -15974,13 +16091,20 @@ submerge_configure() {
                     continue
                 fi
                 if [ "$_in" = "-" ]; then
+                    if ! submerge_conf_set SUBMERGE_EXCLUDE ""; then
+                        red "❌ 清空排除协议失败：$SUBMERGE_CONF"
+                        menu_pause; continue
+                    fi
                     SUBMERGE_EXCLUDE=""
-                    submerge_conf_set SUBMERGE_EXCLUDE ""
                     unset REPORT_EXCLUDE 2> /dev/null || true
                     green "✅ 已清空排除协议（改为全部上报）"
                 elif [ -n "$_in" ]; then
-                    SUBMERGE_EXCLUDE="$(printf '%s' "$_in" | tr -d '[:space:]')"
-                    submerge_conf_set SUBMERGE_EXCLUDE "$SUBMERGE_EXCLUDE"
+                    _new_ex="$(printf '%s' "$_in" | tr -d '[:space:]')"
+                    if ! submerge_conf_set SUBMERGE_EXCLUDE "$_new_ex"; then
+                        red "❌ 写入排除协议失败：$SUBMERGE_CONF"
+                        menu_pause; continue
+                    fi
+                    SUBMERGE_EXCLUDE="$_new_ex"
                     unset REPORT_EXCLUDE 2> /dev/null || true
                     green "✅ 不上报的协议已更新：${SUBMERGE_EXCLUDE}"
                 else
@@ -15992,8 +16116,11 @@ submerge_configure() {
                 reading "  确认清空全部上报配置与上报状态？(y/N): " _in
                 case "$_in" in
                     y | Y | yes | YES)
-                        _submerge_clear_all
-                        green "✅ 已清除上报配置与上报状态"
+                        if _submerge_clear_all; then
+                            green "✅ 已清除上报配置与上报状态"
+                        else
+                            red "❌ 清除上报配置失败"
+                        fi
                         ;;
                     *) purple "  已取消" ;;
                 esac
@@ -16486,7 +16613,7 @@ main() {
             geo_prefetch
             green "开始覆盖式安装流程..."
             green "1、即将开始清理操作（保留二进制）..."
-            cleandel
+            cleandel || return 1
             green "1.1、清理操作完成..."
             sleep 2
 
