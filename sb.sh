@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================== 作者和版本信息 ==================
-VERSION="3.2.110(2026-12-22)"
+VERSION="3.2.111(2026-12-22)"
 AUTHOR="littleDoraemon"
 # ================== 作者和版本信息 结束 ==============
 
@@ -364,6 +364,11 @@ get_subscribe_flag() {
 
 # 统一判断工具：只有值严格等于 yes 才视为启用
 is_yes() { [ "${1:-}" = "yes" ]; }
+
+# 统计逗号分隔列表的项数（忽略空项）；用于安装参数回显里的「单选/多选」计数
+_csv_count() {
+    awk -v s="${1:-}" 'BEGIN { n = 0; m = split(s, a, ","); for (i = 1; i <= m; i++) if (a[i] != "") n++; print n }'
+}
 
 # 这些变量是你脚本外部用来“开启协议”的标记：
 # hypt / vlrt / tupt / anypt / socks5pt
@@ -991,12 +996,18 @@ disable_autostart() {
 # - 执行前校验内容含有 VERSION 声明，防止错误页/被篡改内容被当成脚本执行
 # - 版本与生成 wrapper 时不一致时给出提示（用于发现 raw.githubusercontent 的 CDN 缓存 / 拉取异常）
 gen_online_wrapper() {
+    # wrapper 里的值会被 bash 再次解析：用 printf %q 安全引用，
+    # 避免 SB_SCRIPT_URL 里的 $ / 反引号 / 引号在 wrapper 运行时被展开（甚至执行命令）
+    local _q_ver _q_folder _q_url
+    _q_ver="$(printf '%q' "$VERSION")"
+    _q_folder="$(printf '%q' "$SINGBOX_FOLDER_PATH")"
+    _q_url="$(printf '%q' "$SCRIPT_URL")"
     cat << EOF
 #!/usr/bin/env bash
 set -e
-EXPECT_SB_VER="$VERSION"
-SB_FOLDER="$SINGBOX_FOLDER_PATH"
-SB_URL="$SCRIPT_URL"
+EXPECT_SB_VER=$_q_ver
+SB_FOLDER=$_q_folder
+SB_URL=$_q_url
 
 _fetch() {
     if command -v curl >/dev/null 2>&1; then
@@ -1084,22 +1095,34 @@ ensure_singbox_shortcut() {
     fi
     chmod +x "$wrapper" 2> /dev/null || true
 
-    # ✅ 用户级入口（建链接）
-    ln -sf "$wrapper" "$link_local1" 2> /dev/null || true
-    chmod +x "$link_local1" 2> /dev/null || true
+    # ✅ 用户级入口（建链接；目标已被其他程序占用时不覆盖）
+    if _sb_link_replaceable "$link_local1" "$wrapper"; then
+        ln -sf "$wrapper" "$link_local1" 2> /dev/null || true
+        chmod +x "$link_local1" 2> /dev/null || true
+    fi
 
-    ln -sf "$wrapper" "$link_local2" 2> /dev/null || true
-    chmod +x "$link_local2" 2> /dev/null || true
+    if _sb_link_replaceable "$link_local2" "$wrapper"; then
+        ln -sf "$wrapper" "$link_local2" 2> /dev/null || true
+        chmod +x "$link_local2" 2> /dev/null || true
+    fi
 
     # ✅ root：系统目录入口（通常立刻生效，且不需要改 PATH）
     if [ "$(id -u)" -eq 0 ]; then
         [ -d "/usr/local/bin" ] || mkdir -p /usr/local/bin 2> /dev/null || true
         if [ -d "/usr/local/bin" ] && [ -w "/usr/local/bin" ]; then
-            ln -sf "$wrapper" "$link_sys1" 2> /dev/null || true
-            chmod +x "$link_sys1" 2> /dev/null || true
+            if _sb_link_replaceable "$link_sys1" "$wrapper"; then
+                ln -sf "$wrapper" "$link_sys1" 2> /dev/null || true
+                chmod +x "$link_sys1" 2> /dev/null || true
+            else
+                yellow "⚠️ ${link_sys1} 已被其他程序占用，跳过覆盖（未改动原文件）"
+            fi
         elif [ -d "/usr/bin" ] && [ -w "/usr/bin" ]; then
-            ln -sf "$wrapper" "$link_sys2" 2> /dev/null || true
-            chmod +x "$link_sys2" 2> /dev/null || true
+            if _sb_link_replaceable "$link_sys2" "$wrapper"; then
+                ln -sf "$wrapper" "$link_sys2" 2> /dev/null || true
+                chmod +x "$link_sys2" 2> /dev/null || true
+            else
+                yellow "⚠️ ${link_sys2} 已被其他程序占用，跳过覆盖（未改动原文件）"
+            fi
         fi
     fi
 
@@ -1135,6 +1158,19 @@ _sb_remove_own_link() {
     case "$_target" in
         "$_wrapper" | "$OLD_SINGBOX_FOLDER"/*) rm -f "$_link" 2> /dev/null || true ;;
     esac
+}
+
+# 快捷入口目标是否可安全替换：不存在 / 已指向当前 wrapper / 旧安装目录下的入口。
+# 用户自己安装的同名命令绝不能覆盖（ln -sf 会直接删掉原文件）。
+_sb_link_replaceable() {
+    local _link="$1" _wrapper="$2" _target=""
+    [ -e "$_link" ] || [ -L "$_link" ] || return 0
+    [ -L "$_link" ] || return 1
+    _target="$(readlink "$_link" 2> /dev/null)" || return 1
+    case "$_target" in
+        "$_wrapper" | "$OLD_SINGBOX_FOLDER"/*) return 0 ;;
+    esac
+    return 1
 }
 
 cleanup_singbox_shortcut() {
@@ -1189,17 +1225,25 @@ ensure_sb_shortcut() {
     fi
     chmod +x "$sbw" 2> /dev/null || true
 
-    local done_link=""
+    local done_link="" _blocked=""
     if [ "$(id -u)" -eq 0 ]; then
         [ -d "/usr/local/bin" ] || mkdir -p /usr/local/bin 2> /dev/null || true
         if [ -d "/usr/local/bin" ] && [ -w "/usr/local/bin" ]; then
-            ln -sf "$sbw" /usr/local/bin/sb 2> /dev/null || true
-            chmod +x /usr/local/bin/sb 2> /dev/null || true
-            done_link="/usr/local/bin/sb"
+            if _sb_link_replaceable /usr/local/bin/sb "$sbw"; then
+                ln -sf "$sbw" /usr/local/bin/sb 2> /dev/null || true
+                chmod +x /usr/local/bin/sb 2> /dev/null || true
+                done_link="/usr/local/bin/sb"
+            else
+                _blocked="/usr/local/bin/sb"
+            fi
         elif [ -d "/usr/bin" ] && [ -w "/usr/bin" ]; then
-            ln -sf "$sbw" /usr/bin/sb 2> /dev/null || true
-            chmod +x /usr/bin/sb 2> /dev/null || true
-            done_link="/usr/bin/sb"
+            if _sb_link_replaceable /usr/bin/sb "$sbw"; then
+                ln -sf "$sbw" /usr/bin/sb 2> /dev/null || true
+                chmod +x /usr/bin/sb 2> /dev/null || true
+                done_link="/usr/bin/sb"
+            else
+                _blocked="/usr/bin/sb"
+            fi
         fi
     fi
 
@@ -1212,6 +1256,10 @@ ensure_sb_shortcut() {
         green " ✅ 已创建快捷命令：sb（${done_link}）"
         echo ""
         print_sb_shortcut_help
+    elif [ -n "$_blocked" ]; then
+        echo ""
+        yellow " ⚠️ 已生成 wrapper，但 ${_blocked} 已被其他程序占用，未覆盖（避免破坏现有命令）"
+        green "   可直接运行：$sbw"
     else
         echo ""
         yellow " ⚠️ 已生成 wrapper，但未能写入系统目录，请手动执行："
@@ -1727,7 +1775,7 @@ EOF
 
     if command -v rc-service > /dev/null 2>&1; then
         local _init="/etc/init.d/${SB_NGINX_SVC}"
-        if [ -f "$_init" ] && grep -q 'unit-rev: 6' "$_init" 2> /dev/null; then
+        if [ -f "$_init" ] && grep -q 'unit-rev: 7' "$_init" 2> /dev/null; then
             # 同上：init 脚本在，也要确认它真的挂进了 default 运行级
             if [ ! -e "/etc/runlevels/default/$SB_NGINX_SVC" ]; then
                 rc-update add "$SB_NGINX_SVC" default > /dev/null 2>&1
@@ -1748,7 +1796,7 @@ EOF
         # started/start/stop 全部直接用 start-stop-daemon 按 pidfile 判定。
         cat > "$_init" << EOF
 #!/sbin/openrc-run
-# unit-rev: 6
+# unit-rev: 7
 description="sb nginx service (sandboxed subscribe/argo gateway)"
 command="$SB_NGINX_BIN"
 command_args="-p \\"$SB_NGINX_DIR/\\" -c conf/nginx.conf"
@@ -1817,7 +1865,17 @@ stop() {
         fi
         if kill -0 "\$_sb_np" 2> /dev/null; then
             kill -KILL "\$_sb_np" 2> /dev/null || true
+            _sb_w=0
+            while kill -0 "\$_sb_np" 2> /dev/null && [ "\$_sb_w" -lt 3 ]; do
+                sleep 1
+                _sb_w=\$((_sb_w + 1))
+            done
         fi
+    fi
+    # 只有确认进程真的退出才删 pidfile 并报成功，否则服务状态会与实际不符
+    if [ -n "\$_sb_np" ] && kill -0 "\$_sb_np" 2> /dev/null; then
+        eend 1
+        return 1
     fi
     rm -f "\$pidfile" 2> /dev/null
     eend 0
@@ -6961,6 +7019,9 @@ ensure_nginx_if_needed() {
     # ✅ 不需要 nginx：既不安装，也不启动；若旧配置的沙箱 nginx 还在跑则停掉，
     #    同时清理旧订阅文件/配置并取消开机自启，避免旧的 /sub/<uuid> 入口在重启后重新暴露
     if ! $need_nginx; then
+        # 旧版（2.0.x）可能还在系统 nginx 里留有 singbox.conf：即使本次不需要 Nginx，
+        # 也要清掉并平滑 reload，否则旧 /sub 入口和端口占用会一直残留
+        cleanup_legacy_system_nginx_conf
         if [ -x "$SB_NGINX_BIN" ] && sb_nginx_running; then
             yellow "ℹ️ subscribe 未开启且未启用 Argo 和 ws_cdn，停止沙箱 Nginx（旧订阅入口不再可用）"
             if ! nginx_stop > /dev/null 2>&1; then
@@ -7523,22 +7584,22 @@ ins() {
     if [ -z "${socks5pt+x}" ] && [ -s "$SINGBOX_FOLDER_PATH/port_socks5" ]; then socksp=yes; fi
     debug_log "【调试】关键参数：argo=${argo:-<空>}，ws_cdn=${ws_cdn:-<空>}，vmag=${vmag:-<空>}，subscribe=$(get_subscribe_flag 2> /dev/null || echo ${subscribe:-false})，nginx_pt=${nginx_pt:-<空>}，argo_pt=${argo_pt:-<空>}"
     # 无交互/交互统一：按「交互式菜单安装」顺序打印安装参数日志（仅展示，不影响流程与下载顺序）
-    local _a_c _a_n _w_c _w_n _a_sfx="" _w_sfx=""
+    local _a_n _w_n _a_sfx="" _w_sfx=""
     if [ -n "${argo:-}" ]; then
-        _a_c="${argo//[!,]/}"; _a_n=$((${#_a_c}+1))
+        _a_n="$(_csv_count "$argo")"
         if [ "$_a_n" -eq 1 ]; then _a_sfx="(单选，${_a_n}个)"; else _a_sfx="(已多选，${_a_n}个)"; fi
     fi
     if [ -n "${ws_cdn:-}" ]; then
-        _w_c="${ws_cdn//[!,]/}"; _w_n=$((${#_w_c}+1))
+        _w_n="$(_csv_count "$ws_cdn")"
         if [ "$_w_n" -eq 1 ]; then _w_sfx="(单选，${_w_n}个)"; else _w_sfx="(已多选，${_w_n}个)"; fi
     fi
-    local _dlist="" _d_c _d_n _d_sfx=""
+    local _dlist="" _d_n _d_sfx=""
     [ -n "$vlr" ]  && _dlist="$_dlist,vless-reality"
     [ -n "$hyp" ]  && _dlist="$_dlist,hysteria2"
     [ -n "$tup" ]  && _dlist="$_dlist,tuic"
     [ -n "$anyp" ] && _dlist="$_dlist,anytls"
     _dlist="${_dlist#,}"
-    [ -n "$_dlist" ] && { _d_c="${_dlist//[!,]/}"; _d_n=$((${#_d_c}+1)); if [ "$_d_n" -eq 1 ]; then _d_sfx="(单选，${_d_n}个)"; else _d_sfx="(已多选，${_d_n}个)"; fi; }
+    [ -n "$_dlist" ] && { _d_n="$(_csv_count "$_dlist")"; if [ "$_d_n" -eq 1 ]; then _d_sfx="(单选，${_d_n}个)"; else _d_sfx="(已多选，${_d_n}个)"; fi; }
     # 用「生效值」而不是环境变量：覆盖安装时没传 subscribe，实际状态要读文件，
     # 否则横幅会显示「不开启」而实际订阅是开着的
     local _sub_txt="不开启" _sub_eff
@@ -8793,6 +8854,22 @@ regenerate_links_and_sub() {
     return "$_rls_rc"
 }
 
+# 读取协议端口的权威值：优先 sb.json 里的 listen_port，缺失时回退落盘端口文件；
+# 空值/非法值返回 1（调用方中止生成并保留旧 jh.txt，不能写出残缺链接）
+_regen_proto_port() {
+    local _tag="$1" _pfile="$2" _p=""
+    _p="$(jq -r --arg t "$_tag" '.inbounds[]? | select(.tag == $t) | .listen_port // empty' \
+        "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null | head -n1)"
+    if [ -z "$_p" ] && [ -s "$SINGBOX_FOLDER_PATH/$_pfile" ]; then
+        _p="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/$_pfile" 2> /dev/null)"
+    fi
+    case "$_p" in '' | *[!0-9]*) return 1 ;; esac
+    [ "${#_p}" -le 5 ] || return 1
+    _p=$((10#$_p))
+    [ "$_p" -ge 1 ] && [ "$_p" -le 65535 ] || return 1
+    printf '%s' "$_p"
+}
+
 _regen_links_body() {
     local _cip_arg="${1:-}"
     local uuid server_ip sxname port_hy2 hy_sni SHA256_hy2 port_tu tu_sni password
@@ -8818,9 +8895,9 @@ _regen_links_body() {
     server_ip=$(cat "$SINGBOX_FOLDER_PATH/server_ip" 2> /dev/null)
     # 直连协议对外域名（direct_host 落盘的文件）→ 有掩码时直连链接地址用域名，无则用真实 server_ip
     # 说明：direct_host 只影响直连协议，Argo/回源协议的链接用各自 CDN 域名，不受影响
-    local addr
-    addr="$(cat "$SINGBOX_FOLDER_PATH/direct_host" 2> /dev/null | tr -d '\r\n')"
-    addr="${addr:-$server_ip}"
+    local addr _dh=""
+    _dh="$(cat "$SINGBOX_FOLDER_PATH/direct_host" 2> /dev/null | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    addr="${_dh:-$server_ip}"
     # 清洗 name（去掉 CR/LF，防跨行注入订阅）
     sxname=$(cat "$SINGBOX_FOLDER_PATH/name" 2> /dev/null | tr -d '\r\n')
 
@@ -8829,8 +8906,13 @@ _regen_links_body() {
         red "❌ uuid 文件缺失或非法，已中止生成节点/订阅（保留原 jh.txt）" >&2
         return 1
     fi
-    if [ -z "$addr" ]; then
-        red "❌ 缺少 server_ip / direct_host，已中止生成节点/订阅（保留原 jh.txt）" >&2
+    if [ -n "$_dh" ]; then
+        if ! is_valid_domain "$_dh"; then
+            red "❌ direct_host 文件内容非法（${_dh}），已中止生成节点/订阅（保留原 jh.txt）" >&2
+            return 1
+        fi
+    elif [ -z "$server_ip" ] || ! is_valid_ip_strict "$(strip_ip_brackets_all "$server_ip")"; then
+        red "❌ server_ip 缺失或非法（${server_ip:-空}），已中止生成节点/订阅（保留原 jh.txt）" >&2
         return 1
     fi
     # sb.json 缺失/损坏或缺少 jq 时，下面 sb_inbound_exists 会全部返回假 → 不能先清空旧 jh.txt，
@@ -8861,7 +8943,12 @@ _regen_links_body() {
     # Hysteria2 protocol (hy2)
     if sb_inbound_exists "hy2-sb"; then
         _hdr d "直连协议信息"
-        port_hy2=$(cat "$SINGBOX_FOLDER_PATH/port_hy2")
+        if ! port_hy2="$(_regen_proto_port "hy2-sb" port_hy2)"; then
+            rm -f "$_gen_jh" 2> /dev/null
+            _JH_TARGET=""
+            red "❌ Hysteria2 端口缺失或非法，已中止生成节点/订阅（保留原 jh.txt）" >&2
+            return 1
+        fi
         hy_sni=$(cat "$SINGBOX_FOLDER_PATH/hy_sni")
         SHA256_hy2=""
         if [ -s "$SINGBOX_FOLDER_PATH/cert.pem" ] \
@@ -8885,7 +8972,12 @@ _regen_links_body() {
 
     # TUIC protocol (tuic or tupt)
     if sb_inbound_exists "tuic-sb"; then
-        port_tu=$(cat "$SINGBOX_FOLDER_PATH/port_tu")
+        if ! port_tu="$(_regen_proto_port "tuic-sb" port_tu)"; then
+            rm -f "$_gen_jh" 2> /dev/null
+            _JH_TARGET=""
+            red "❌ TUIC 端口缺失或非法，已中止生成节点/订阅（保留原 jh.txt）" >&2
+            return 1
+        fi
         tu_sni=$(cat "$SINGBOX_FOLDER_PATH/tu_sni")
         password=$uuid
 
@@ -8898,7 +8990,12 @@ _regen_links_body() {
     fi
     # VLESS-Reality-Vision protocol (vless-reality-vision)
     if sb_inbound_exists "vless-reality-vision-sb"; then
-        port_vlr=$(cat "$SINGBOX_FOLDER_PATH/port_vlr")
+        if ! port_vlr="$(_regen_proto_port "vless-reality-vision-sb" port_vlr)"; then
+            rm -f "$_gen_jh" 2> /dev/null
+            _JH_TARGET=""
+            red "❌ VLESS-Reality 端口缺失或非法，已中止生成节点/订阅（保留原 jh.txt）" >&2
+            return 1
+        fi
         public_key="$(_to_urlsafe_base64 "$(sed -n '2p' "$SINGBOX_FOLDER_PATH/reality.key" | awk '{print $2}')")"
         short_id=$(cat "$SINGBOX_FOLDER_PATH/short_id")
         vl_sni=$(cat "$SINGBOX_FOLDER_PATH/vl_sni")
@@ -8917,7 +9014,12 @@ _regen_links_body() {
     fi
     # AnyTLS protocol output
     if sb_inbound_exists "anytls-sb"; then
-        port_any=$(cat "$SINGBOX_FOLDER_PATH/port_any")
+        if ! port_any="$(_regen_proto_port "anytls-sb" port_any)"; then
+            rm -f "$_gen_jh" 2> /dev/null
+            _JH_TARGET=""
+            red "❌ AnyTLS 端口缺失或非法，已中止生成节点/订阅（保留原 jh.txt）" >&2
+            return 1
+        fi
         any_sni=$(cat "$SINGBOX_FOLDER_PATH/any_sni")
 
         anytls_link="anytls://${uuid}@${addr}:${port_any}?security=tls&sni=${any_sni}&fp=firefox&insecure=1&allowInsecure=1&type=tcp#$(node_frag "${sxname}anytls")"
@@ -10245,11 +10347,32 @@ check_port_conflicts_or_exit() {
         vars="$vars argo_pt nginx_pt"
     fi
 
+    # 显式传入的 nginx_pt / argo_pt 即使本次不需要 Nginx 也会被 write2SingboxFolders 落盘，
+    # 非法值必须在这里拦截，不能等下次启用订阅/Argo 时才爆
+    if [ -n "${_SB_ENV_NGINX_PT:-}" ] && ! _is_port_int "$nginx_pt"; then
+        echo
+        red "❌ 端口参数非法：nginx_pt=${nginx_pt}（必须是 1-65535 的整数）"
+        exit 1
+    fi
+    if [ -n "${_SB_ENV_ARGO_PT:-}" ] && ! _is_port_int "$argo_pt"; then
+        echo
+        red "❌ 端口参数非法：argo_pt=${argo_pt}（必须是 1-65535 的整数）"
+        exit 1
+    fi
+
+    # WS-CDN 关闭时，残留的 port_*_ws_cdn 文件不代表端口仍被占用，不参与冲突检查
+    local _ws_cdn_on=0
+    [ -n "$(ws_cdn_val ws_cdn)" ] && _ws_cdn_on=1
+
     declare -A used # port -> "name=value, name=value..."
     local has_conflict=0
 
     local k v _pf _fv
     for k in $vars; do
+        case "$k" in
+            ws_cdn_vmess | ws_cdn_vless | ws_cdn_trojan)
+                [ "$_ws_cdn_on" = "1" ] || continue ;;
+        esac
         if [[ "$k" == "nginx_pt" ]]; then
             v="$nginx_eff" # 用有效默认值参与检查，但不改 nginx_pt 本身
         elif [[ "$k" == "argo_pt" ]]; then
@@ -11155,8 +11278,7 @@ menu_collect_install() {
     fi
     if [ -n "$_argo_list" ]; then
         export argo="$_argo_list"
-        _argo_comma="${_argo_list//[!,]/}"
-        _argo_n=$((${#_argo_comma}+1))
+        _argo_n="$(_csv_count "$_argo_list")"
         if [ "$_argo_n" -eq 1 ]; then _argo_sfx="单选，${_argo_n}个"; else _argo_sfx="已多选，${_argo_n}个"; fi
         green "  ↳ Argo 协议: ${_argo_list} (${_argo_sfx})"
     else
@@ -11207,8 +11329,7 @@ menu_collect_install() {
         _ws_list="${_ws_list#,}"
         if [ -n "$_ws_list" ]; then
             export ws_cdn="$_ws_list"
-            _ws_comma="${_ws_list//[!,]/}"
-            _ws_n=$((${#_ws_comma}+1))
+            _ws_n="$(_csv_count "$_ws_list")"
             if [ "$_ws_n" -eq 1 ]; then _ws_sfx="单选，${_ws_n}个"; else _ws_sfx="已多选，${_ws_n}个"; fi
             green "  ↳ WS-CDN 回源 启用: ${_ws_list}（${_ws_sfx}，回源端口 = nginx_pt，稍后订阅步骤可设置，默认 8080）"
             # 各协议的专属 CF 优选域名/SNI 在下方「Argo 隧道配置」之后、开启订阅之前另行填写
@@ -14690,6 +14811,26 @@ _detect_server_ip() {
     esac
 }
 
+# 刷新「另一地址族」备用节点用的 ip_v4 / ip_v6 文件（与 write_server_ip 同口径：只记录公网可入站地址）
+# 改了 server_ip 后必须同步刷新，否则旧文件会让 alt_family_addr 输出指向过期地址的死链
+refresh_alt_family_ips() {
+    local _res _v4 _v6 _fail=0
+    _res="$(check_ip_connectivity "${v46url:-https://icanhazip.com}" 2> /dev/null)"
+    _v4="$(strip_ip_brackets_all "$(printf '%s' "${_res%%|*}" | tr -d '\r\n')")"
+    _v6="$(strip_ip_brackets_all "$(printf '%s' "${_res##*|}" | tr -d '\r\n')")"
+    if _is_valid_ipv4_strict "$_v4" && _ipv4_is_public "$_v4"; then
+        sb_write_atomic "$SINGBOX_FOLDER_PATH/ip_v4" "$_v4" || _fail=1
+    else
+        rm -f "$SINGBOX_FOLDER_PATH/ip_v4" 2> /dev/null || _fail=1
+    fi
+    if _is_valid_ipv6_strict "$_v6" && _ipv6_is_global "$_v6"; then
+        sb_write_atomic "$SINGBOX_FOLDER_PATH/ip_v6" "$_v6" || _fail=1
+    else
+        rm -f "$SINGBOX_FOLDER_PATH/ip_v6" 2> /dev/null || _fail=1
+    fi
+    return "$_fail"
+}
+
 edit_server_ip_menu() {
     local _sel="" _in="" _cur="" _dh="" _new="" _fmt="" _pref="" _vendor=""
     while true; do
@@ -14744,6 +14885,9 @@ edit_server_ip_menu() {
                     menu_pause
                     continue
                 fi
+                if ! refresh_alt_family_ips; then
+                    yellow "  ⚠️ 刷新另一地址族 IP 文件（ip_v4/ip_v6）失败，备用节点可能仍用旧地址"
+                fi
                 if ! refresh_sb_and_sub; then
                     red "❌ server_ip 已写入为 ${_fmt}，但节点/订阅刷新或服务重启失败，请检查上方提示/日志"
                     menu_pause
@@ -14776,6 +14920,9 @@ edit_server_ip_menu() {
                     red "❌ 写入 server_ip 文件失败，服务器地址未修改"
                     menu_pause
                     continue
+                fi
+                if ! refresh_alt_family_ips; then
+                    yellow "  ⚠️ 刷新另一地址族 IP 文件（ip_v4/ip_v6）失败，备用节点可能仍用旧地址"
                 fi
                 if ! refresh_sb_and_sub; then
                     red "❌ server_ip 已写入为 ${_fmt}，但节点/订阅刷新或服务重启失败，请检查上方提示/日志"
@@ -15104,8 +15251,8 @@ gen_diag_bundle() {
             done
         fi
         echo "================= 诊断包结束 ================="
-    } > "$_out" 2>&1 || [ ! -s "$_out" ]; then
-        red "❌ 诊断包写入失败：$_out"
+    } > "$_out" 2>&1 || [ ! -s "$_out" ] || ! grep -q '^================= 诊断包结束' "$_out" 2> /dev/null; then
+        red "❌ 诊断包写入失败或内容不完整：$_out"
         rm -f "$_out" 2>/dev/null
         return 1
     fi
