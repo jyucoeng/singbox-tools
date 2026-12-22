@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================== 作者和版本信息 ==================
-VERSION="3.2.109(2026-12-22)"
+VERSION="3.2.110(2026-12-22)"
 AUTHOR="littleDoraemon"
 # ================== 作者和版本信息 结束 ==============
 
@@ -209,6 +209,8 @@ export name=${name:-''}
 _normalize_ws_cdn() {
     printf '%s' "${1:-}" | tr -d ' \t' | tr '[:upper:]' '[:lower:]'
 }
+# 记录是否显式传入 ws_cdn（含显式传空）：显式空值必须能关闭旧落盘配置，不能被回读覆盖
+_SB_HAS_WS_CDN="${ws_cdn+x}"
 export ws_cdn="$(_normalize_ws_cdn "${ws_cdn:-}")"
 export ws_cdn_cf_host=${ws_cdn_cf_host:-''}        # 共享 CDN 连接地址（未设回退 cdn_host）
 export ws_cdn_sni=${ws_cdn_sni:-''}          # 共享 SNI（未设回退 ws_cdn_cf_host）
@@ -2600,7 +2602,7 @@ is_valid_domain() {
     [ -n "$d" ] || return 1
     # 拒绝嵌入 CR/LF（grep 按行匹配，需先整体校验无换行，防止跨行首行匹配绕过）
     [ "$d" = "$(printf '%s' "$d" | tr -d '\r\n')" ] || return 1
-    printf '%s' "$d" | grep -qE '^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$'
+    printf '%s' "$d" | grep -qE '^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+([a-zA-Z]{2,}|[xX][nN]--[a-zA-Z0-9-]{0,57}[a-zA-Z0-9])$'
 }
 
 # 校验 Argo token —— 黑名单模式：只拒绝真正会破坏落地处的字符，其余一律放行。
@@ -3928,6 +3930,11 @@ sbj_save() {
 ws_cdn_val() {
      local k="$1" v=""
      v="${!k:-}"
+     # 显式传入 ws_cdn（含空值）优先于落盘文件；否则 ws_cdn= 关不掉已启用的 WS-CDN
+     if [ "$k" = "ws_cdn" ] && [ -n "${_SB_HAS_WS_CDN:-}" ]; then
+         printf '%s' "$v"
+         return 0
+     fi
      if [ -n "$v" ]; then
          printf '%s' "$v"
          return 0
@@ -4086,7 +4093,7 @@ installsb() {
     echo "=========开始下载/安装Sing-box内核========="
 
     # 环境变量未显式指定时按落盘配置恢复 Argo / WS-CDN 开关，避免 nginx 仍按旧配置反代而 sb.json 缺 inbound
-    if [ -z "${ws_cdn:-}" ] && [ -z "${_SB_ENV_WS_CDN:-}" ]; then
+    if [ -z "${ws_cdn:-}" ] && [ -z "${_SB_ENV_WS_CDN:-}" ] && [ -z "${_SB_HAS_WS_CDN:-}" ]; then
         ws_cdn="$(ws_cdn_val ws_cdn)"
         ws_cdn="$(_normalize_ws_cdn "$ws_cdn")"
     fi
@@ -4581,7 +4588,7 @@ is_tunable_os() {
 }
 
 os_tune_fetch() {
-    local _url="$OS_TUNE_URL" _tmp="$OS_TUNE_FILE.tmp" _api="$OS_TUNE_API" _u
+    local _url="$OS_TUNE_URL" _tmp="${OS_TUNE_FILE}.tmp.$$" _api="$OS_TUNE_API" _u
     mkdir -p "$SINGBOX_FOLDER_PATH" 2> /dev/null
     # raw.githubusercontent 有 CDN 缓存，带时间戳绕开旧副本
     case "$_url" in
@@ -7198,7 +7205,14 @@ EOF
     case "$ipzz_local" in
         4) prefer_ip="$v4_local" ;;
         6) prefer_ip="$v6_local" ;;
-        *) prefer_ip="${v4_local:-$v6_local}" ;;
+        *)
+            # 自动模式优先 IPv4，但 v4 必须是真的合法 IP；不能只因非空就采用（可能是代理/门户错误页）
+            if is_valid_ip_strict "$(strip_ip_brackets_all "$v4_local")"; then
+                prefer_ip="$v4_local"
+            else
+                prefer_ip="${v6_local:-$v4_local}"
+            fi
+            ;;
     esac
 
     debug_log "【调试】pick_server_ip_for_install：prefer_ip=$prefer_ip"
@@ -7232,11 +7246,12 @@ EOF
                     (curl -s4m2 -k "$v46url" 2> /dev/null) || (wget -4 -qO- --timeout=2 --tries=2 "$v46url" 2> /dev/null)
                 )"
                 debug_log "【调试】pick_server_ip_for_install：自动模式先兜底抓公网 IPv4，serip_raw=$serip_raw"
-                if [ -z "$serip_raw" ]; then
+                # v4 返回非空但非法（错误页/HTML/代理提示）时也必须回退 IPv6，不能只看是否为空
+                if [ -z "$serip_raw" ] || ! is_valid_ip_strict "$(strip_ip_brackets_all "$serip_raw")"; then
                     serip_raw="$(
                         (curl -s6m2 -k "$v46url" 2> /dev/null) || (wget -6 -qO- --timeout=2 --tries=2 "$v46url" 2> /dev/null)
                     )"
-                    debug_log "【调试】pick_server_ip_for_install：IPv4 为空，抓公网 IPv6 结束，serip_raw=$serip_raw"
+                    debug_log "【调试】pick_server_ip_for_install：IPv4 为空或非法，抓公网 IPv6 结束，serip_raw=$serip_raw"
                 fi
                 ;;
         esac
@@ -8015,7 +8030,7 @@ write2SingboxFolders() {
 
     # ✅ ws+ws+tls+cdn 直连参数落盘（开关 + 共享默认 + 每协议专属；env 空保留旧文件/从旧名迁移）
     # ws_cdn：只在显式传入时覆盖（菜单改动走 _set_ws_cdn_proto 直接写文件）
-    if [ -n "${_SB_ENV_WS_CDN:-}" ]; then
+    if [ -n "${_SB_ENV_WS_CDN:-}" ] || [ -n "${_SB_HAS_WS_CDN:-}" ]; then
         if [ -n "$ws_cdn" ]; then
             _w2f_put "$SINGBOX_FOLDER_PATH/ws_cdn" "$ws_cdn"
         else
@@ -10459,7 +10474,7 @@ menu_pause() {
 
 # 交互安装取消时恢复环境：menu_collect_install 会直接 export 一堆参数，
 # 若取消后不还原，menu_pause/refresh_install_cmd 会把未安装的随机参数写进 install_cmd.txt
-_SB_MENU_SNAP_VARS="DEBUG_FLAG ippz out_ip direct_host uuid hy_sni vl_sni vl_sni_pt tu_sni any_sni socks5_username socks5_password socks5_wl_flag socks5_ips name reality_private reality_public ARGO_DOMAIN ARGO_AUTH agn agk argo argo_cf_host argo_cf_pt cdn_host cdn_pt argo_vmess_cf_host argo_vmess_cf_pt argo_vless_cf_host argo_vless_cf_pt argo_trojan_cf_host argo_trojan_cf_pt ws_cdn ws_cdn_cf_host ws_cdn_sni ws_cdn_cf_pt ws_cdn_vmess_cf_host ws_cdn_vmess_sni ws_cdn_vmess_cf_pt ws_cdn_vless_cf_host ws_cdn_vless_sni ws_cdn_vless_cf_pt ws_cdn_trojan_cf_host ws_cdn_trojan_sni ws_cdn_trojan_cf_pt vlrt hypt tupt anypt socks5pt port_vm_ws port_vl_ws port_tr port_hy2 port_vlr port_tu port_any port_socks5 trp vmag hyp vmp vlp vlr tup anyp socksp ws_vmp ws_vlp ws_trp subscribe nginx_pt argo_pt _SB_ENV_HY_SNI _SB_ENV_VL_SNI _SB_ENV_VL_SNI_PT _SB_ENV_TU_SNI _SB_ENV_ANY_SNI _SB_ENV_NGINX_PT _SB_ENV_ARGO_PT _SB_ENV_SUBSCRIBE _SB_ENV_WS_CDN _SB_MENU_COLLECTED"
+_SB_MENU_SNAP_VARS="DEBUG_FLAG ippz out_ip direct_host uuid hy_sni vl_sni vl_sni_pt tu_sni any_sni socks5_username socks5_password socks5_wl_flag socks5_ips name reality_private reality_public ARGO_DOMAIN ARGO_AUTH agn agk argo argo_cf_host argo_cf_pt cdn_host cdn_pt argo_vmess_cf_host argo_vmess_cf_pt argo_vless_cf_host argo_vless_cf_pt argo_trojan_cf_host argo_trojan_cf_pt ws_cdn ws_cdn_cf_host ws_cdn_sni ws_cdn_cf_pt ws_cdn_vmess_cf_host ws_cdn_vmess_sni ws_cdn_vmess_cf_pt ws_cdn_vless_cf_host ws_cdn_vless_sni ws_cdn_vless_cf_pt ws_cdn_trojan_cf_host ws_cdn_trojan_sni ws_cdn_trojan_cf_pt vlrt hypt tupt anypt socks5pt port_vm_ws port_vl_ws port_tr port_hy2 port_vlr port_tu port_any port_socks5 trp vmag hyp vmp vlp vlr tup anyp socksp ws_vmp ws_vlp ws_trp subscribe nginx_pt argo_pt _SB_ENV_HY_SNI _SB_ENV_VL_SNI _SB_ENV_VL_SNI_PT _SB_ENV_TU_SNI _SB_ENV_ANY_SNI _SB_ENV_NGINX_PT _SB_ENV_ARGO_PT _SB_ENV_SUBSCRIBE _SB_ENV_WS_CDN _SB_HAS_WS_CDN _SB_MENU_COLLECTED"
 _SB_MENU_ENV_SNAP=()
 _SB_MENU_ENV_SNAP_SET=()
 _SB_MENU_ENV_SNAP_EXP=()
@@ -10932,7 +10947,7 @@ menu_collect_install() {
         ws_cdn_trojan_cf_host ws_cdn_trojan_sni ws_cdn_trojan_cf_pt 2> /dev/null
     # 菜单本次重新询问 subscribe / ws_cdn / nginx_pt：先清掉启动环境里的「显式指定」标记，
     # 后面按用户本次选择重新置位，否则 write2SingboxFolders 会保留旧文件而忽略菜单选择
-    unset _SB_ENV_NGINX_PT _SB_ENV_ARGO_PT _SB_ENV_SUBSCRIBE _SB_ENV_WS_CDN \
+    unset _SB_ENV_NGINX_PT _SB_ENV_ARGO_PT _SB_ENV_SUBSCRIBE _SB_ENV_WS_CDN _SB_HAS_WS_CDN \
         _SB_ENV_HY_SNI _SB_ENV_VL_SNI _SB_ENV_VL_SNI_PT _SB_ENV_TU_SNI _SB_ENV_ANY_SNI 2> /dev/null
 
     echo ""
@@ -11073,9 +11088,25 @@ menu_collect_install() {
     green "  c) Hysteria2"
     green "  d) TUIC"
     green "  e) AnyTLS"
-    reading "输入选项 (回车默认=全部直连协议 b c d e): " _ch
-    [ -z "$_ch" ] && _ch="b c d e"
-    _ch="$(printf '%s' "$_ch" | tr ',' ' ' | tr '[:upper:]' '[:lower:]')"
+    local _ch_bad=""
+    while true; do
+        reading "输入选项 (回车默认=全部直连协议 b c d e): " _ch
+        _ch="$(printf '%s' "$_ch" | tr ',' ' ' | tr '[:upper:]' '[:lower:]')"
+        # 全空/纯空白 = 默认全选；只接受 b/c/d/e，避免隐藏字母（如 h）绕过下面的 Socks5 询问
+        [ -z "${_ch//[[:space:]]/}" ] && { _ch="b c d e"; break; }
+        _ch_bad=""
+        for _sel in $_ch; do
+            case "$_sel" in
+                b|c|d|e) : ;;
+                *) _ch_bad="$_ch_bad $_sel" ;;
+            esac
+        done
+        if [ -n "$_ch_bad" ]; then
+            red "  ❌ 无效选项:${_ch_bad}（只能填 b/c/d/e，如 'b c' 或直接回车全选）"
+            continue
+        fi
+        break
+    done
     # 去重：重复输入只算一次（如 b,b,c → b c），影响后续回显/启用标记/端口设置
     local _ch_uniq=""
     for _sel in $_ch; do
@@ -14009,6 +14040,8 @@ _sb_run_with_timeout() {
     _wd=$!
     wait "$_pid" 2> /dev/null
     _rc=$?
+    # 看门狗子 shell 可能还在 sleep：先清掉它的子进程再结束，避免每次调用都留下一枚孤儿 sleep
+    _sb_kill_descendants_of "$_wd" 2> /dev/null || true
     kill -9 "$_wd" 2> /dev/null || true
     cat "$_out" 2> /dev/null
     rm -f "$_out" 2> /dev/null
@@ -14390,7 +14423,9 @@ edit_identity_menu() {
                 # 仅当当前安装确实需要 Nginx（订阅/Argo/WS-CDN）时才重建/重启沙箱 Nginx；
                 # 纯直连安装改 UUID 时不再强行安装或要求 Nginx 可用
                 local _need_ngx=0 _nf=0
-                if is_true "$(get_subscribe_flag)" || need_argo || [ -n "$(ws_cdn_val ws_cdn)" ]; then
+                # 除了 ws_cdn 开关文件，还要看实际 WS-CDN inbound：文件丢失/中断恢复时不能漏配 nginx
+                if is_true "$(get_subscribe_flag)" || need_argo || [ -n "$(ws_cdn_val ws_cdn)" ] \
+                    || _ws_cdn_proto_enabled vmess || _ws_cdn_proto_enabled vless || _ws_cdn_proto_enabled trojan; then
                     _need_ngx=1
                 fi
                 if [ "$_need_ngx" = "1" ]; then
@@ -14481,12 +14516,16 @@ edit_identity_menu() {
                     menu_pause; continue
                 fi
                 if ! sb_write_atomic "$SINGBOX_FOLDER_PATH/socks5_user" "$_val" 600; then
-                    jq --arg u "$_old_u" \
+                    if jq --arg u "$_old_u" \
                         '(.inbounds[]? | select(.tag == "socks5-sb") | .users[0].username) = $u' \
                         "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
-                        && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp" > /dev/null 2>&1 || true
-                    rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
-                    red "❌ 写入 socks5_user 文件失败，已回滚 sb.json 中的用户名"
+                        && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp" > /dev/null 2>&1; then
+                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+                        red "❌ 写入 socks5_user 文件失败，已回滚 sb.json 中的用户名"
+                    else
+                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+                        red "❌ 写入 socks5_user 文件失败，且回滚 sb.json 中的用户名失败；请检查 sb.json 与 socks5_user 是否一致"
+                    fi
                     menu_pause; continue
                 fi
                 export socks5_username="$_val"
@@ -14517,12 +14556,16 @@ edit_identity_menu() {
                     menu_pause; continue
                 fi
                 if ! sb_write_atomic "$SINGBOX_FOLDER_PATH/socks5_pass" "$_val" 600; then
-                    jq --arg p "$_old_p" \
+                    if jq --arg p "$_old_p" \
                         '(.inbounds[]? | select(.tag == "socks5-sb") | .users[0].password) = $p' \
                         "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
-                        && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp" > /dev/null 2>&1 || true
-                    rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
-                    red "❌ 写入 socks5_pass 文件失败，已回滚 sb.json 中的密码"
+                        && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp" > /dev/null 2>&1; then
+                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+                        red "❌ 写入 socks5_pass 文件失败，已回滚 sb.json 中的密码"
+                    else
+                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+                        red "❌ 写入 socks5_pass 文件失败，且回滚 sb.json 中的密码失败；请检查 sb.json 与 socks5_pass 是否一致"
+                    fi
                     menu_pause; continue
                 fi
                 export socks5_password="$_val"
@@ -15771,6 +15814,12 @@ add_socks5_proxy() {
     esac
     if [ -z "$_server" ] || ! _is_choice_int_in_range "$_port" 1 65535; then
         red "格式错误：缺少 IP 或端口非法（需 1-65535，${_host_port}）"; menu_pause; return
+    fi
+    # 代理地址必须是合法域名/IP 或单标签主机名（如 localhost），不能把空格/非法字符写进 sb.json
+    if ! is_valid_host_or_ip "$_server" \
+        && ! printf '%s' "$_server" | grep -qE '^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$'; then
+        red "❌ 代理地址非法：${_server}（需为合法域名/IP，如 1.2.3.4、proxy.example.com）"
+        menu_pause; return
     fi
     _port=$((10#$_port))
 
