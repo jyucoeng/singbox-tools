@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================== 作者和版本信息 ==================
-VERSION="3.2.108(2026-12-22)"
+VERSION="3.2.109(2026-12-22)"
 AUTHOR="littleDoraemon"
 # ================== 作者和版本信息 结束 ==============
 
@@ -196,6 +196,10 @@ export argo_vless_cf_host=${argo_vless_cf_host:-''}
 export argo_vless_cf_pt=${argo_vless_cf_pt:-''}
 export argo_trojan_cf_host=${argo_trojan_cf_host:-''}
 export argo_trojan_cf_pt=${argo_trojan_cf_pt:-''}
+# 兼容 ipzz / ippz 两种写法：统一归一到 ippz（ipzz 优先，与历史读取顺序一致），
+# 再清掉 ipzz，避免菜单/后续逻辑只读其中一个时出现 IP 偏好不一致或残留旧值
+if [ -n "${ipzz:-}" ]; then ippz="$ipzz"; fi
+unset ipzz 2>/dev/null || true
 export ippz=${ippz:-''}
 export name=${name:-''}
 
@@ -3034,13 +3038,14 @@ set_sbyx() {
     v4v6 # This now sets both v4_ok and v6_ok
 
     # Determine which connection to prefer based on the availability of IPv4 and IPv6
-    if [ "$ippz" = "4" ]; then
+    local _ip_pref="${ipzz:-${ippz:-}}"
+    if [ "$_ip_pref" = "4" ]; then
         if [ "$v4_ok" = true ]; then
             sbyx='ipv4_only'
         else
             sbyx='prefer_ipv4'
         fi
-    elif [ "$ippz" = "6" ]; then
+    elif [ "$_ip_pref" = "6" ]; then
         if [ "$v6_ok" = true ]; then
             sbyx='ipv6_only'
         else
@@ -3977,6 +3982,8 @@ argo_eff_host() {
     h="$(ws_cdn_val "argo_${p}_cf_host")"
     [ -n "$h" ] || h="$(ws_cdn_val "argo_cf_host")"
     [ -n "$h" ] || h="$(cat "$SINGBOX_FOLDER_PATH/cdn_host" 2>/dev/null)"
+    # 落盘文件缺失/为空时回退安装默认值，避免 _regen_links_body 因 host 为空跳过所有 Argo 节点
+    [ -n "$h" ] || h="saas.sin.fan"
     printf '%s' "$h"
 }
 # 生效 Argo 连接端口：协议专属 > 共享 argo_cf_pt（新名）> 旧存档 cdn_pt；https 系端口，非法回退 443
@@ -7154,7 +7161,8 @@ _ipv6_is_global() {
     printf '%s' "$_ip" | grep -q ':' || return 1
     _l="$(printf '%s' "$_ip" | tr 'A-Z' 'a-z')"
     case "$_l" in
-        :: | ::1) return 1 ;;
+        # 未指定/回环/IPv4 映射等 ::/96 段都不是可入站的公网服务器地址
+        ::*) return 1 ;;
         fe8* | fe9* | fea* | feb*) return 1 ;;
         fc* | fd*) return 1 ;;
         fec* | fed* | fee* | fef*) return 1 ;;
@@ -12649,9 +12657,12 @@ edit_snis_menu() {
                 menu_pause
                 ;;
             5)
-                NEW_PORT=""
-                ask_new_port "VLESS 伪装" || { menu_pause; continue; }
-                _val="$NEW_PORT"
+                reading "  请输入新的 VLESS 伪装端口 (1-65535，留空=取消): " _val
+                [ -z "$_val" ] && { yellow "已取消"; menu_pause; continue; }
+                if ! is_valid_port "$_val"; then
+                    red "❌ VLESS 伪装端口无效 (1-65535)"; menu_pause; continue
+                fi
+                _val=$((10#$_val))
                 # 先把 vl_sni_pt 文件写入（失败则不动 sb.json），再改 sb.json；sb.json 失败时回滚文件
                 local _old_sni_pt="" _had_sni_pt=0
                 [ -s "$SINGBOX_FOLDER_PATH/vl_sni_pt" ] && { _old_sni_pt="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/vl_sni_pt" 2> /dev/null)"; _had_sni_pt=1; }
@@ -14613,7 +14624,7 @@ _detect_server_ip() {
             return 0
             ;;
         6)
-            _is_valid_ipv6_strict "$_v6" && { printf '%s' "$_v6"; return 0; }
+            _is_valid_ipv6_strict "$_v6" && _ipv6_is_global "$_v6" && { printf '%s' "$_v6"; return 0; }
             return 1
             ;;
         *)
@@ -14621,7 +14632,7 @@ _detect_server_ip() {
                 # v4 是 CDN 的地址 → 说明 v4 出口被代理了，优先改用 v6
                 _vendor="$(_ip_cdn_vendor "$_v4")" || _vendor=""
                 [ -n "$_vendor" ] || _ipv4_is_public "$_v4" || _vendor="保留/私有或 CDN 地址段"
-                if [ -n "$_vendor" ] && _is_valid_ipv6_strict "$_v6"; then
+                if [ -n "$_vendor" ] && _is_valid_ipv6_strict "$_v6" && _ipv6_is_global "$_v6"; then
                     yellow "  ⚠️ 出口 IPv4 ${_v4} 属于 ${_vendor}（CDN 厂商），已改用 IPv6 ${_v6}" >&2
                     printf '%s' "$_v6"
                     return 0
@@ -14630,7 +14641,7 @@ _detect_server_ip() {
                 printf '%s' "$_v4"
                 return 0
             fi
-            _is_valid_ipv6_strict "$_v6" && { printf '%s' "$_v6"; return 0; }
+            _is_valid_ipv6_strict "$_v6" && _ipv6_is_global "$_v6" && { printf '%s' "$_v6"; return 0; }
             return 1
             ;;
     esac
@@ -17048,8 +17059,9 @@ submerge_configure() {
                     unset REPORT_EXCLUDE 2> /dev/null || true
                     green "✅ 已清空排除协议（改为全部上报）"
                 elif [ -n "$_in" ]; then
-                    local _old_ex="${SUBMERGE_EXCLUDE:-}" _raw_ex=""
-                    _raw_ex="$(printf '%s' "$_in" | tr -d '[:space:]')"
+                    local _old_ex="${SUBMERGE_EXCLUDE:-}" _raw_ex="" _new_ex=""
+                    # 与 submerge_load 保持同一口径：空格/换行/逗号都可作为分隔符
+                    _raw_ex="$(printf '%s' "$_in" | tr '[:space:]' ',' | sed 's/,,*/,/g; s/^,//; s/,$//')"
                     SUBMERGE_EXCLUDE="$_raw_ex"
                     _new_ex="$(submerge_exclude_list)"
                     if [ -z "$_new_ex" ]; then
