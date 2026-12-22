@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================== 作者和版本信息 ==================
-VERSION="3.2.106(2026-12-22)"
+VERSION="3.2.107(2026-12-22)"
 AUTHOR="littleDoraemon"
 # ================== 作者和版本信息 结束 ==============
 
@@ -1063,9 +1063,17 @@ ensure_singbox_shortcut() {
     mkdir -p "$SINGBOX_FOLDER_PATH" "$HOME/.local/bin" "$HOME/bin"
 
     # ✅ wrapper：优先本地脚本，否则在线拉取脚本（最新分支 + 内容/版本校验）
-    if ! gen_online_wrapper > "$wrapper" || [ ! -s "$wrapper" ]; then
-        rm -f "$wrapper" 2> /dev/null
-        red "❌ 生成 singbox wrapper 失败：$wrapper（请检查磁盘空间/权限）"
+    # 先写临时文件再原子替换：生成失败时不能把原本可用的 wrapper 截断/删掉
+    local _wrap_tmp="${wrapper}.tmp.$$"
+    if ! gen_online_wrapper > "$_wrap_tmp" || [ ! -s "$_wrap_tmp" ]; then
+        rm -f "$_wrap_tmp" 2> /dev/null
+        red "❌ 生成 singbox wrapper 失败：${wrapper}（已保留原有 wrapper，请检查磁盘空间/权限）"
+        return 1
+    fi
+    chmod +x "$_wrap_tmp" 2> /dev/null || true
+    if ! mv -f "$_wrap_tmp" "$wrapper" 2> /dev/null; then
+        rm -f "$_wrap_tmp" 2> /dev/null
+        red "❌ 替换 singbox wrapper 失败：${wrapper}（已保留原有 wrapper）"
         return 1
     fi
     chmod +x "$wrapper" 2> /dev/null || true
@@ -1112,6 +1120,17 @@ ensure_singbox_shortcut() {
 }
 
 # 清理快捷命令
+# 只删除本脚本创建的快捷入口（软链接指向当前 wrapper 或旧安装目录），
+# 不误删用户自己安装的同名命令（如 /usr/bin/sb）
+_sb_remove_own_link() {
+    local _link="$1" _wrapper="$2" _target=""
+    [ -L "$_link" ] || return 0
+    _target="$(readlink "$_link" 2> /dev/null)" || return 0
+    case "$_target" in
+        "$_wrapper" | "$OLD_SINGBOX_FOLDER"/*) rm -f "$_link" 2> /dev/null || true ;;
+    esac
+}
+
 cleanup_singbox_shortcut() {
     local wrapper="$SINGBOX_FOLDER_PATH/singbox"
 
@@ -1121,14 +1140,14 @@ cleanup_singbox_shortcut() {
     local link_sys2="/usr/bin/singbox"
 
     # 1) 删除入口（系统级 + 用户级）
-    rm -f "$link_local1" 2> /dev/null || true
-    rm -f "$link_local2" 2> /dev/null || true
+    _sb_remove_own_link "$link_local1" "$wrapper"
+    _sb_remove_own_link "$link_local2" "$wrapper"
     rm -f "$wrapper" 2> /dev/null || true
 
     # root 才能删系统目录入口
     if [ "$(id -u)" -eq 0 ]; then
-        rm -f "$link_sys1" 2> /dev/null || true
-        rm -f "$link_sys2" 2> /dev/null || true
+        _sb_remove_own_link "$link_sys1" "$wrapper"
+        _sb_remove_own_link "$link_sys2" "$wrapper"
     fi
 
     # 2) 刷新命令缓存
@@ -1149,9 +1168,17 @@ ensure_sb_shortcut() {
     local sbw="$SINGBOX_FOLDER_PATH/sb-cmd"
 
     mkdir -p "$SINGBOX_FOLDER_PATH" 2> /dev/null || true
-    if ! gen_online_wrapper > "$sbw" || [ ! -s "$sbw" ]; then
-        rm -f "$sbw" 2> /dev/null
-        red "❌ 生成 sb wrapper 失败：$sbw（请检查磁盘空间/权限）"
+    # 先写临时文件再原子替换：生成失败时保留原本可用的 sb wrapper
+    local _sbw_tmp="${sbw}.tmp.$$"
+    if ! gen_online_wrapper > "$_sbw_tmp" || [ ! -s "$_sbw_tmp" ]; then
+        rm -f "$_sbw_tmp" 2> /dev/null
+        red "❌ 生成 sb wrapper 失败：${sbw}（已保留原有 wrapper，请检查磁盘空间/权限）"
+        return 1
+    fi
+    chmod +x "$_sbw_tmp" 2> /dev/null || true
+    if ! mv -f "$_sbw_tmp" "$sbw" 2> /dev/null; then
+        rm -f "$_sbw_tmp" 2> /dev/null
+        red "❌ 替换 sb wrapper 失败：${sbw}（已保留原有 wrapper）"
         return 1
     fi
     chmod +x "$sbw" 2> /dev/null || true
@@ -1228,11 +1255,12 @@ print_sb_shortcut_help() {
 
 # 清理 sb 快捷命令
 cleanup_sb_shortcut() {
+    local sbw="$SINGBOX_FOLDER_PATH/sb-cmd"
     if [ "$(id -u)" -eq 0 ]; then
-        rm -f /usr/local/bin/sb 2> /dev/null || true
-        rm -f /usr/bin/sb 2> /dev/null || true
+        _sb_remove_own_link /usr/local/bin/sb "$sbw"
+        _sb_remove_own_link /usr/bin/sb "$sbw"
     fi
-    rm -f "$SINGBOX_FOLDER_PATH/sb-cmd" 2> /dev/null || true
+    rm -f "$sbw" 2> /dev/null || true
 
     hash -r 2> /dev/null || true
     command -v rehash > /dev/null 2>&1 && rehash 2> /dev/null || true
@@ -6231,11 +6259,10 @@ nginx_restart() {
             && "$SB_NGINX_BIN" -p "$SB_NGINX_DIR/" -c conf/nginx.conf -s reload > /dev/null 2>&1; then
             # reload 只是发 SIGHUP：新监听端口 bind 失败时 nginx 会继续用旧配置但命令仍返回 0，
             # 必须确认新端口确实由沙箱 nginx 监听，否则退回 stop+start（那里会给出占用诊断）
-            local _np _ap _ok=1 _wait=0
+            local _np _ap _ok=0 _wait=0
             _np="$(_eff_nginx_pt)"
             _ap="$(_eff_argo_pt)"
             if printf '%s' "$_np" | grep -qE '^[0-9]+$' && printf '%s' "$_ap" | grep -qE '^[0-9]+$'; then
-                _ok=0
                 while [ "$_wait" -lt 4 ]; do
                     if _sb_nginx_listening_on "$_np" && _sb_nginx_listening_on "$_ap"; then
                         _ok=1
@@ -7009,6 +7036,8 @@ _is_valid_ipv4_strict() {
 
 _is_valid_ipv6_strict() {
     local ip="${1:-}"
+    # "::" 是未指定地址，不能当作服务器/CDN 主机使用
+    [ "$ip" = "::" ] && return 1
     printf '%s' "$ip" | grep -q ':' || return 1
     printf '%s' "$ip" | grep -qE '^[0-9a-fA-F:]+$' || return 1
     printf '%s' "$ip" | awk '
@@ -7208,7 +7237,9 @@ EOF
             if [ "$ipzz_local" = "4" ]; then
                 yellow "⚠️ 出口 IPv4 ${server_ip} 属于 ${_cdn_vendor}（CDN 厂商），但已指定 ippz=4，仍按 IPv4 写入"
                 debug_log "【调试】pick_server_ip_for_install：ippz=4 显式指定，保留 IPv4 ${server_ip}"
-            elif [ -n "$v6_local" ] && _is_valid_ipv6_strict "$(strip_ip_brackets_all "$v6_local")"; then
+            elif [ -n "$v6_local" ] \
+                && _is_valid_ipv6_strict "$(strip_ip_brackets_all "$v6_local")" \
+                && _ipv6_is_global "$(strip_ip_brackets_all "$v6_local")"; then
                 yellow "⚠️ 出口 IPv4 ${server_ip} 属于 ${_cdn_vendor}（CDN 厂商），已改用 IPv6 ${v6_local}"
                 debug_log "【调试】pick_server_ip_for_install：v4 属于 CDN，改用 v6=${v6_local}"
                 server_ip="$(strip_ip_brackets_all "$v6_local")"
@@ -7694,6 +7725,25 @@ ins() {
 
         # 2.3 生成 Argo 凭据（JSON / token）
         # 仅用于“当前启动流程”，不用于重启判断
+        # 原地 sb ins（没有先 cleandel）未显式传 agn/agk 时，沿用已落盘的固定隧道域名与凭据；
+        # 否则会误判为“临时隧道”，把 tunnel.yml/tunnel.json/sbargotoken 与 argo 服务单元删掉。
+        local _argo_domain_from_saved=0
+        if [ -z "${ARGO_DOMAIN:-}" ] && [ -s "$SINGBOX_FOLDER_PATH/argo_domain" ]; then
+            ARGO_DOMAIN="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/argo_domain" 2> /dev/null)"
+            _argo_domain_from_saved=1
+        fi
+        if [ -z "${ARGO_AUTH:-}" ]; then
+            if [ -s "$SINGBOX_FOLDER_PATH/sbargotoken" ]; then
+                ARGO_AUTH="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/sbargotoken" 2> /dev/null)"
+            elif [ -s "$SINGBOX_FOLDER_PATH/tunnel.json" ]; then
+                ARGO_AUTH="$(cat "$SINGBOX_FOLDER_PATH/tunnel.json" 2> /dev/null)"
+            fi
+        fi
+        if [ "${_argo_domain_from_saved:-0}" = "1" ] && [ -z "${ARGO_AUTH:-}" ]; then
+            red "❌ 检测到已落盘的 Argo 域名，但固定隧道凭据文件（tunnel.json / sbargotoken）缺失或为空"
+            yellow "   已中止，避免误走临时隧道分支删掉原有 Argo 配置；请补齐凭据，或用 sb rep 重装"
+            return 1
+        fi
         if ! prepare_argo_credentials "$ARGO_AUTH" "$ARGO_DOMAIN" "$argoport"; then
             red "❌ Argo 凭据准备失败，已中止 Argo 配置（请检查 ARGO_DOMAIN / ARGO_AUTH）"
             return 1
@@ -7793,7 +7843,10 @@ ins() {
     # 3. 安装完成后的 legacy 收尾逻辑
     #    （进程检测）
     # =====================================================
-    post_install_finalize_legacy
+    if ! post_install_finalize_legacy; then
+        red "❌ 安装收尾检测失败：未检测到 sing-box/cloudflared 正在运行，安装未成功"
+        return 1
+    fi
     debug_log "【调试】post_install_finalize_legacy 已执行完成"
 
     # 创建 sb 快捷命令
@@ -8615,8 +8668,11 @@ _subgen_lock_is_stale() {
 
 subgen_lock_acquire() {
     local lk="$LOGS_DIR/.subgen.lock" _max="${SUBGEN_LOCK_WAIT:-30}" _i=0 _brk=""
+    case "$_max" in '' | *[!0-9]*) _max=30 ;; esac
+    [ "$_max" -lt 0 ] && _max=0
     mkdir -p "$LOGS_DIR" 2> /dev/null
-    while [ "$_i" -lt "$_max" ]; do
+    # 用 -le：SUBGEN_LOCK_WAIT=0 也应至少尝试一次抢锁，而不是直接判定失败
+    while [ "$_i" -le "$_max" ]; do
         if mkdir "$lk" 2> /dev/null; then
             # 必须先把持有者 pid 落盘再宣告拿到锁：pid 写失败就撤销本次抢锁重试，
             # 否则 release 看到空 pid 或其它等待者会误判持有者身份
@@ -8998,8 +9054,12 @@ _regen_links_body() {
     if [ "$_sub_rc" -ne 0 ]; then
         # 订阅文件没有更新成功：恢复旧 jh.txt，避免节点列表与旧 sub.txt 不一致
         if [ "$_had_old_jh" = "1" ]; then
-            mv -f "$_old_jh_bak" "$SINGBOX_FOLDER_PATH/jh.txt" 2> /dev/null || rm -f "$_old_jh_bak" 2> /dev/null || true
-            chmod 600 "$SINGBOX_FOLDER_PATH/jh.txt" 2> /dev/null || true
+            if mv -f "$_old_jh_bak" "$SINGBOX_FOLDER_PATH/jh.txt" 2> /dev/null; then
+                chmod 600 "$SINGBOX_FOLDER_PATH/jh.txt" 2> /dev/null || true
+            else
+                # 恢复失败时保留备份，绝不删除最后一份可用节点列表
+                red "❌ 恢复原 jh.txt 失败，旧节点列表备份保留在：${_old_jh_bak}" >&2
+            fi
         else
             rm -f "$SINGBOX_FOLDER_PATH/jh.txt" 2> /dev/null || true
         fi
@@ -9097,6 +9157,7 @@ cleandel() {
     elif ! crontab_dump_to "$ct_tmp" 2> /dev/null; then
         yellow "  ⚠ 读取现有 crontab 失败，跳过定时任务清理（避免清空其它用户任务）"
         rm -f "$ct_tmp" 2> /dev/null
+        _fail=1
     else
         # 只删本脚本自己写的任务；原来的 /.*singbox.*/d 会把用户任何含 singbox 的
         # 无关定时任务一起删掉
@@ -9327,6 +9388,11 @@ rebuild_argo_service() {
 }
 
 argorestart() {
+    # 未启用任何 Argo 协议时不再重启 cloudflared：否则关闭 Argo 协议后，
+    # `sb res` / 菜单“重启服务”仍会把残留的 argo.service 重新拉起来
+    if ! need_argo; then
+        return 0
+    fi
     # ===============================
     # systemd 管理：直接 restart，不要手动 pkill（同 sbrestart 原理）
     # ⚠️ 只有 argo.service 存在时才走 systemctl；临时隧道 / 未启用 Argo 时没有该 unit，
@@ -10110,7 +10176,7 @@ check_port_conflicts_or_exit() {
 
     # 固定检查协议端口；subscribe=true 时才额外检查 nginx_pt
     # 注：vmpt/vlpt/trpt 已彻底废弃（不再读取），不参与端口冲突检查
-    local vars="vlrt hypt tupt anypt socks5pt"
+    local vars="vlrt hypt tupt anypt socks5pt ws_cdn_vmess ws_cdn_vless ws_cdn_trojan"
     if $need_nginx; then
         vars="$vars argo_pt nginx_pt"
     fi
@@ -10141,6 +10207,9 @@ check_port_conflicts_or_exit() {
                 tupt)  _pf=port_tu ;;
                 anypt) _pf=port_any ;;
                 socks5pt) _pf=port_socks5 ;;
+                ws_cdn_vmess)  _pf=port_vmess_ws_cdn ;;
+                ws_cdn_vless)  _pf=port_vless_ws_cdn ;;
+                ws_cdn_trojan) _pf=port_trojan_ws_cdn ;;
                 *)     _pf="" ;;
             esac
             if [ -n "$_pf" ] && [ -s "$SINGBOX_FOLDER_PATH/$_pf" ]; then
@@ -11291,11 +11360,17 @@ menu_collect_install() {
             local _prev_ah="" _prev_ap=""
             for _agp in $(argo_proto_list | tr ',' ' '); do
                 [ -n "$_agp" ] || continue
-                if [ -n "$_prev_ah" ]; then
-                    reading "  ${_agp}-Argo 专属 CF 优选域名/IP (回车=沿用 ${_prev_ah}): " _agah
-                else
-                    reading "  ${_agp}-Argo 专属 CF 优选域名/IP (回车=默认 saas.sin.fan): " _agah
-                fi
+                while true; do
+                    if [ -n "$_prev_ah" ]; then
+                        reading "  ${_agp}-Argo 专属 CF 优选域名/IP (回车=沿用 ${_prev_ah}): " _agah
+                    else
+                        reading "  ${_agp}-Argo 专属 CF 优选域名/IP (回车=默认 saas.sin.fan): " _agah
+                    fi
+                    [ -z "$_agah" ] && break
+                    _agah="$(strip_ip_brackets_all "$_agah")"
+                    is_valid_host_or_ip "$_agah" && break
+                    red "  ❌ 必须是合法域名或 IPv4/IPv6，请重新输入（回车=沿用/默认）"
+                done
                 if [ -n "$_agah" ]; then
                     printf -v "argo_${_agp}_cf_host" '%s' "$_agah"
                 elif [ -n "$_prev_ah" ]; then
@@ -11327,8 +11402,16 @@ menu_collect_install() {
             done
         else
             _ah_sh=""
-            reading "  Argo 共享 CF 优选域名 argo_cf_host (回车=默认 saas.sin.fan): " _ah_sh
-            if [ -n "$_ah_sh" ]; then export argo_cf_host="$_ah_sh"; fi
+            while true; do
+                reading "  Argo 共享 CF 优选域名 argo_cf_host (回车=默认 saas.sin.fan): " _ah_sh
+                [ -z "$_ah_sh" ] && break
+                _ah_sh="$(strip_ip_brackets_all "$_ah_sh")"
+                if is_valid_host_or_ip "$_ah_sh"; then
+                    export argo_cf_host="$_ah_sh"
+                    break
+                fi
+                red "  ❌ 必须是合法域名或 IPv4/IPv6，请重新输入（回车=默认 saas.sin.fan）"
+            done
             green "  ↳ Argo 共享 CF 优选域名: ${argo_cf_host:-saas.sin.fan}"
             _ap_sh=""
             while true; do
@@ -11368,11 +11451,17 @@ menu_collect_install() {
                 echo ""
                 green "  ── ${_wn}-WS-CDN ──"
                 green "     默认值：CDN 优选域名=saas.sin.fan, CDN 端口=443(仅限 HTTPS 系端口 ${HTTPS_CDN_PORTS_TEXT})"
-                if [ -n "$_prev_host" ]; then
-                    reading "  ${_wn}-WS-CDN 专属 CF 优选域名/IP (回车=沿用 ${_prev_host}): " _wh
-                else
-                    reading "  ${_wn}-WS-CDN 专属 CF 优选域名/IP (回车=用默认 saas.sin.fan): " _wh
-                fi
+                while true; do
+                    if [ -n "$_prev_host" ]; then
+                        reading "  ${_wn}-WS-CDN 专属 CF 优选域名/IP (回车=沿用 ${_prev_host}): " _wh
+                    else
+                        reading "  ${_wn}-WS-CDN 专属 CF 优选域名/IP (回车=用默认 saas.sin.fan): " _wh
+                    fi
+                    [ -z "$_wh" ] && break
+                    _wh="$(strip_ip_brackets_all "$_wh")"
+                    is_valid_host_or_ip "$_wh" && break
+                    red "  ❌ 必须是合法域名或 IPv4/IPv6，请重新输入（回车=沿用/默认）"
+                done
                 if [ -n "$_wh" ]; then
                     printf -v "ws_cdn_${_ws_p}_cf_host" '%s' "$_wh"
                 elif [ -n "$_prev_host" ]; then
@@ -11429,8 +11518,16 @@ menu_collect_install() {
         else
             # ---- 统一设置：只填一次共享参数 ----
             green "     默认值：CDN 优选域名=saas.sin.fan, CDN 端口=443(仅限 HTTPS 系端口 ${HTTPS_CDN_PORTS_TEXT})"
-            reading "  共享 CF 优选域名 ws_cdn_cf_host (回车=默认 saas.sin.fan): " _uch
-            if [ -n "$_uch" ]; then export ws_cdn_cf_host="$_uch"; fi
+            while true; do
+                reading "  共享 CF 优选域名 ws_cdn_cf_host (回车=默认 saas.sin.fan): " _uch
+                [ -z "$_uch" ] && break
+                _uch="$(strip_ip_brackets_all "$_uch")"
+                if is_valid_host_or_ip "$_uch"; then
+                    export ws_cdn_cf_host="$_uch"
+                    break
+                fi
+                red "  ❌ 必须是合法域名或 IPv4/IPv6，请重新输入（回车=默认 saas.sin.fan）"
+            done
             green "  ↳ WS-CDN 共享 CF 优选域名: ${ws_cdn_cf_host:-saas.sin.fan}"
             local _usn=""
             while true; do
@@ -11902,11 +11999,11 @@ edit_ports_menu() {
                 if [ -n "$_bak" ]; then
                     mv -f "$_bak" "$SINGBOX_FOLDER_PATH/tunnel.yml" 2> /dev/null || _rb_fail=1
                 fi
-                regen_nginx_and_restart > /dev/null 2>&1 || true
+                regen_nginx_and_restart > /dev/null 2>&1 || _rb_fail=1
                 if [ "$_rb_fail" = "0" ]; then
                     red "❌ Nginx 配置更新/重启失败，已回滚 Argo 端口修改"
                 else
-                    red "❌ Nginx 配置更新/重启失败，且回滚 Argo 端口/tunnel.yml 部分失败，请手动检查 argoport 与 tunnel.yml"
+                    red "❌ Nginx 配置更新/重启失败，且回滚 Argo 端口/tunnel.yml/Nginx 配置部分失败，请手动检查 argoport、tunnel.yml 与 Nginx 配置"
                 fi
                 menu_pause; continue
             fi
@@ -11941,9 +12038,14 @@ edit_ports_menu() {
             continue
         fi
         if ! sb_write_atomic "$SINGBOX_FOLDER_PATH/$_file" "$_port"; then
-            update_inbound_port "$_tag" "$_old_port" > /dev/null 2>&1 || true
+            local _rb_fail=0
+            update_inbound_port "$_tag" "$_old_port" > /dev/null 2>&1 || _rb_fail=1
             rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
-            red "❌ 写入端口文件失败，已回滚 sb.json 中的端口"
+            if [ "$_rb_fail" = "0" ]; then
+                red "❌ 写入端口文件失败，已回滚 sb.json 中的端口"
+            else
+                red "❌ 写入端口文件失败，且回滚 sb.json 中的端口失败，请手动检查 sb.json 与 $_file"
+            fi
             menu_pause
             continue
         fi
@@ -11957,10 +12059,10 @@ edit_ports_menu() {
         esac
         if [ -n "$_need_nginx" ]; then
             if ! regen_nginx_and_restart; then
-                red "❌ Nginx 配置更新/重启失败，已回滚 ${_desc} 端口修改"
-                update_inbound_port "$_tag" "$_old_port" > /dev/null 2>&1 || true
+                local _rb_fail=0
+                update_inbound_port "$_tag" "$_old_port" > /dev/null 2>&1 || _rb_fail=1
                 rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
-                sb_write_atomic "$SINGBOX_FOLDER_PATH/$_file" "$_old_port" > /dev/null 2>&1 || true
+                sb_write_atomic "$SINGBOX_FOLDER_PATH/$_file" "$_old_port" > /dev/null 2>&1 || _rb_fail=1
                 case "$_sel" in
                     4) export vlrt="$_old_port" ;;
                     5) export hypt="$_old_port" ;;
@@ -11968,7 +12070,12 @@ edit_ports_menu() {
                     7) export anypt="$_old_port" ;;
                     9) export socks5pt="$_old_port" ;;
                 esac
-                regen_nginx_and_restart > /dev/null 2>&1 || true
+                regen_nginx_and_restart > /dev/null 2>&1 || _rb_fail=1
+                if [ "$_rb_fail" = "0" ]; then
+                    red "❌ Nginx 配置更新/重启失败，已回滚 ${_desc} 端口修改"
+                else
+                    red "❌ Nginx 配置更新/重启失败，且回滚 ${_desc} 端口/Nginx 配置部分失败，请手动检查 sb.json 与 $_file"
+                fi
                 menu_pause
                 continue
             fi
@@ -12027,23 +12134,31 @@ _enable_subscription() {
     fi
     # 需要时安装沙箱 Nginx、生成配置并启动（subscribe=true 分支会准备 sub.txt）
     if ! ensure_nginx_if_needed; then
-        red "❌ 开启订阅失败：Nginx 安装/配置失败，已回滚为未开启"
-        sb_write_atomic "$SINGBOX_FOLDER_PATH/subscribe" "${_old_sub:-false}" > /dev/null 2>&1 || true
+        local _rb_fail=0
+        sb_write_atomic "$SINGBOX_FOLDER_PATH/subscribe" "${_old_sub:-false}" > /dev/null 2>&1 || _rb_fail=1
         export subscribe="${_old_sub:-false}"
         if [ -n "$_old_np" ]; then
-            sb_write_atomic "$SINGBOX_FOLDER_PATH/nginx_port" "$_old_np" > /dev/null 2>&1 || true
+            sb_write_atomic "$SINGBOX_FOLDER_PATH/nginx_port" "$_old_np" > /dev/null 2>&1 || _rb_fail=1
             export nginx_pt="$_old_np"
         else
-            rm -f "$SINGBOX_FOLDER_PATH/nginx_port" 2> /dev/null
+            rm -f "$SINGBOX_FOLDER_PATH/nginx_port" 2> /dev/null || _rb_fail=1
             export nginx_pt="$NGINX_DEFAULT_PORT"
         fi
         # 重新生成配置，清掉可能已写入的订阅 location
-        [ -x "$SB_NGINX_BIN" ] && setup_nginx_subscribe > /dev/null 2>&1 || true
+        if [ -x "$SB_NGINX_BIN" ] && ! setup_nginx_subscribe > /dev/null 2>&1; then
+            _rb_fail=1
+        fi
         # 开启失败时 nginx_restart 可能已把原本在跑的 Nginx 停掉：按原配置恢复启动
         if [ "$_was_running" = "1" ] && [ -x "$SB_NGINX_BIN" ]; then
             if ! nginx_restart > /dev/null 2>&1; then
+                _rb_fail=1
                 yellow "⚠️ 回滚后 Nginx 未能恢复启动，请稍后重试或查看 $SB_NGINX_DIR/logs/error.log"
             fi
+        fi
+        if [ "$_rb_fail" = "0" ]; then
+            red "❌ 开启订阅失败：Nginx 安装/配置失败，已回滚为未开启"
+        else
+            red "❌ 开启订阅失败：Nginx 安装/配置失败，且回滚配置部分失败，请手动检查 subscribe/nginx_port 与 Nginx 配置"
         fi
         return 1
     fi
@@ -12110,30 +12225,44 @@ edit_subscription_menu() {
                     fi
                     # 配置生成失败（如与 Argo 端口冲突）必须回滚端口并提示，不能静默报成功
                     if ! setup_nginx_subscribe; then
-                        red "❌ 订阅端口修改失败，已恢复原端口: ${_old_np:-未设置}"
+                        local _rb_fail=0
                         if [ -n "$_old_np" ]; then
-                            sb_write_atomic "$SINGBOX_FOLDER_PATH/nginx_port" "$_old_np" > /dev/null 2>&1 || true
+                            sb_write_atomic "$SINGBOX_FOLDER_PATH/nginx_port" "$_old_np" > /dev/null 2>&1 || _rb_fail=1
                             export nginx_pt="$_old_np"
                         else
-                            rm -f "$SINGBOX_FOLDER_PATH/nginx_port" 2> /dev/null
+                            rm -f "$SINGBOX_FOLDER_PATH/nginx_port" 2> /dev/null || _rb_fail=1
                             export nginx_pt="${_old_nginx_pt:-$NGINX_DEFAULT_PORT}"
                         fi
                         # 重写回原端口的 nginx 配置，避免 conf 残留失败那次的新端口
-                        [ -x "$SB_NGINX_BIN" ] && setup_nginx_subscribe > /dev/null 2>&1 || true
+                        if [ -x "$SB_NGINX_BIN" ] && ! setup_nginx_subscribe > /dev/null 2>&1; then
+                            _rb_fail=1
+                        fi
+                        if [ "$_rb_fail" = "0" ]; then
+                            red "❌ 订阅端口修改失败，已恢复原端口: ${_old_np:-未设置}"
+                        else
+                            red "❌ 订阅端口修改失败，且恢复原端口/Nginx 配置部分失败，请手动检查 nginx_port 与 Nginx 配置"
+                        fi
                         menu_pause
                         continue
                     fi
                     if ! nginx_restart; then
-                        red "❌ Nginx 重启失败，已恢复原订阅端口: ${_old_np:-未设置}"
+                        local _rb_fail=0
                         if [ -n "$_old_np" ]; then
-                            sb_write_atomic "$SINGBOX_FOLDER_PATH/nginx_port" "$_old_np" > /dev/null 2>&1 || true
+                            sb_write_atomic "$SINGBOX_FOLDER_PATH/nginx_port" "$_old_np" > /dev/null 2>&1 || _rb_fail=1
                             export nginx_pt="$_old_np"
                         else
-                            rm -f "$SINGBOX_FOLDER_PATH/nginx_port" 2> /dev/null
+                            rm -f "$SINGBOX_FOLDER_PATH/nginx_port" 2> /dev/null || _rb_fail=1
                             export nginx_pt="${_old_nginx_pt:-$NGINX_DEFAULT_PORT}"
                         fi
-                        [ -x "$SB_NGINX_BIN" ] && setup_nginx_subscribe > /dev/null 2>&1 || true
-                        nginx_restart > /dev/null 2>&1 || true
+                        if [ -x "$SB_NGINX_BIN" ] && ! setup_nginx_subscribe > /dev/null 2>&1; then
+                            _rb_fail=1
+                        fi
+                        nginx_restart > /dev/null 2>&1 || _rb_fail=1
+                        if [ "$_rb_fail" = "0" ]; then
+                            red "❌ Nginx 重启失败，已恢复原订阅端口: ${_old_np:-未设置}"
+                        else
+                            red "❌ Nginx 重启失败，且恢复原订阅端口/Nginx 配置部分失败，请手动检查 nginx_port 与 Nginx 配置"
+                        fi
                         menu_pause
                         continue
                     fi
@@ -12241,23 +12370,32 @@ _edit_proto_param() {
         _old_env="${!_k}"
     fi
     _edit_proto_param_rollback() {
+        local _rb_fail=0
         if [ "$_had_new" = "1" ]; then
-            sb_write_atomic "$SINGBOX_FOLDER_PATH/$_k" "$_old_new" > /dev/null 2>&1 || true
+            sb_write_atomic "$SINGBOX_FOLDER_PATH/$_k" "$_old_new" > /dev/null 2>&1 || _rb_fail=1
         else
-            rm -f "$SINGBOX_FOLDER_PATH/$_k" 2> /dev/null || true
+            rm -f "$SINGBOX_FOLDER_PATH/$_k" 2> /dev/null || _rb_fail=1
         fi
         if [ -n "$_legacy" ]; then
             if [ "$_had_legacy" = "1" ]; then
-                sb_write_atomic "$SINGBOX_FOLDER_PATH/$_legacy" "$_old_legacy" > /dev/null 2>&1 || true
+                sb_write_atomic "$SINGBOX_FOLDER_PATH/$_legacy" "$_old_legacy" > /dev/null 2>&1 || _rb_fail=1
             else
-                rm -f "$SINGBOX_FOLDER_PATH/$_legacy" 2> /dev/null || true
+                rm -f "$SINGBOX_FOLDER_PATH/$_legacy" 2> /dev/null || _rb_fail=1
             fi
         fi
         if [ "$_had_env" = "1" ]; then
-            export "$_k=$_old_env"
+            export "$_k=$_old_env" || _rb_fail=1
         else
             unset "$_k" 2> /dev/null || true
         fi
+        return "$_rb_fail"
+    }
+    # 回滚配置文件/环境变量后，还要把节点/订阅与服务恢复到旧配置对应状态
+    _edit_proto_param_rollback_live() {
+        local _rb_fail=0
+        _edit_proto_param_rollback || _rb_fail=1
+        refresh_sb_and_sub > /dev/null 2>&1 || _rb_fail=1
+        return "$_rb_fail"
     }
     if [ "$_v" = "-" ]; then
         # 同时删除该键的旧名别名文件：ws_cdn_val 读不到新文件时会回退旧名，
@@ -12266,14 +12404,21 @@ _edit_proto_param() {
             red "❌ 清除 ${_tip} 文件失败：$SINGBOX_FOLDER_PATH/$_k"; return 1
         fi
         if [ -n "$_legacy" ] && ! rm -f "$SINGBOX_FOLDER_PATH/$_legacy" 2> /dev/null; then
-            _edit_proto_param_rollback
-            red "❌ 清除 ${_tip} 旧文件名失败，已恢复原配置"; return 1
+            if _edit_proto_param_rollback; then
+                red "❌ 清除 ${_tip} 旧文件名失败，已恢复原配置"
+            else
+                red "❌ 清除 ${_tip} 旧文件名失败，且恢复原配置失败，请手动检查 $_k 与 $_legacy"
+            fi
+            return 1
         fi
         # 同步清掉同名环境变量（ws_cdn_val 环境变量优先，否则本次会话仍读旧值）
         unset "$_k" 2> /dev/null
         if ! refresh_sb_and_sub; then
-            _edit_proto_param_rollback
-            red "❌ 已清除 ${_tip}，但节点/订阅刷新或服务重启失败，已恢复原配置，请检查上方提示/日志"
+            if _edit_proto_param_rollback_live; then
+                red "❌ 已清除 ${_tip}，但节点/订阅刷新或服务重启失败，已恢复原配置，请检查上方提示/日志"
+            else
+                red "❌ 已清除 ${_tip}，但节点/订阅刷新或服务重启失败，且回滚/重新生成部分失败，请检查上方提示/日志"
+            fi
             return 1
         fi
         green "✅ 已清除 ${_tip}，该协议回退到共享值"
@@ -12302,8 +12447,11 @@ _edit_proto_param() {
     fi
     export "$_k=$_v"
     if ! refresh_sb_and_sub; then
-        _edit_proto_param_rollback
-        red "❌ ${_tip} 已写入，但节点/订阅刷新或服务重启失败，已恢复原配置，请检查上方提示/日志"
+        if _edit_proto_param_rollback_live; then
+            red "❌ ${_tip} 已写入，但节点/订阅刷新或服务重启失败，已恢复原配置，请检查上方提示/日志"
+        else
+            red "❌ ${_tip} 已写入，但节点/订阅刷新或服务重启失败，且回滚/重新生成部分失败，请检查上方提示/日志"
+        fi
         return 1
     fi
     green "✅ ${_tip} 已修改为: ${_v}"
@@ -13881,7 +14029,7 @@ edit_mask_host_menu() {
         yellow "  想改「真实服务器 IP」本身 → 用 [4][10] 服务器地址"
         echo ""
         if [ -s "$SINGBOX_FOLDER_PATH/direct_host" ]; then
-            _cur_dh="$(cat "$SINGBOX_FOLDER_PATH/direct_host" 2>/dev/null | tr -d '\r\n')"
+            _cur_dh="$(cat "$SINGBOX_FOLDER_PATH/direct_host" 2>/dev/null | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
             if [ -z "$_cur_dh" ]; then
                 # 文件存在但内容为空/纯空白 → 视为未设置，不联网、不反查
                 yellow "  📌 当前对外域名: 未设置（直连链接使用真实 IP，残留文件已忽略）"
@@ -14038,8 +14186,18 @@ _rotate_reality_keypair() {
         _sbak_created=1
     fi
     _restore_old_keyfiles() {
-        if [ "$_kbak_created" = "1" ]; then mv -f "$_kbak" "$_keyf" 2> /dev/null || true; else rm -f "$_keyf" 2> /dev/null; fi
-        if [ "$_sbak_created" = "1" ]; then mv -f "$_sbak" "$_sidf" 2> /dev/null || true; else rm -f "$_sidf" 2> /dev/null; fi
+        local _rb_fail=0
+        if [ "$_kbak_created" = "1" ]; then
+            mv -f "$_kbak" "$_keyf" 2> /dev/null || _rb_fail=1
+        else
+            rm -f "$_keyf" 2> /dev/null || _rb_fail=1
+        fi
+        if [ "$_sbak_created" = "1" ]; then
+            mv -f "$_sbak" "$_sidf" 2> /dev/null || _rb_fail=1
+        else
+            rm -f "$_sidf" 2> /dev/null || _rb_fail=1
+        fi
+        return "$_rb_fail"
     }
     local _tk="${_keyf}.tmp.$$" _ts="${_sidf}.tmp.$$"
     if ! ( umask 077; printf "PrivateKey: %s\nPublicKey: %s\n" "$_priv" "$_pub" > "$_tk" 2> /dev/null ) \
@@ -14051,14 +14209,20 @@ _rotate_reality_keypair() {
     fi
     if ! mv -f "$_tk" "$_keyf" 2> /dev/null || ! mv -f "$_ts" "$_sidf" 2> /dev/null; then
         rm -f "$_tk" "$_ts" "$_tmpj" 2> /dev/null
-        _restore_old_keyfiles
-        red "❌ 写入 reality.key / short_id 失败，已回滚到旧密钥"
+        if _restore_old_keyfiles; then
+            red "❌ 写入 reality.key / short_id 失败，已回滚到旧密钥"
+        else
+            red "❌ 写入 reality.key / short_id 失败，且回滚旧密钥部分失败；备份保留在：${_kbak:-无} / ${_sbak:-无}"
+        fi
         return 1
     fi
     if ! sbj_save "$_tmpj"; then
         rm -f "$_tmpj" 2> /dev/null
-        _restore_old_keyfiles
-        red "❌ 写入 sb.json 失败，已回滚 reality.key / short_id"
+        if _restore_old_keyfiles; then
+            red "❌ 写入 sb.json 失败，已回滚 reality.key / short_id"
+        else
+            red "❌ 写入 sb.json 失败，且回滚旧密钥部分失败；备份保留在：${_kbak:-无} / ${_sbak:-无}"
+        fi
         return 1
     fi
     rm -f "$_kbak" "$_sbak" 2> /dev/null || true
@@ -14167,11 +14331,22 @@ edit_identity_menu() {
                     fi
                 fi
                 if ! sb_write_atomic "$SINGBOX_FOLDER_PATH/uuid" "$_val" 600; then
+                    local _rb_fail=0
                     if [ -n "$_sb_bak" ]; then
-                        mv -f "$_sb_bak" "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null || cp -p "$_sb_bak" "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null || true
-                        rm -f "$_sb_bak" 2> /dev/null || true
+                        if mv -f "$_sb_bak" "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null; then
+                            chmod 600 "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null || true
+                        elif cp -p "$_sb_bak" "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null; then
+                            chmod 600 "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null || true
+                            rm -f "$_sb_bak" 2> /dev/null || true
+                        else
+                            _rb_fail=1
+                        fi
                     fi
-                    red "❌ 写入 uuid 文件失败，UUID 未修改"
+                    if [ "$_rb_fail" = "0" ]; then
+                        red "❌ 写入 uuid 文件失败，UUID 未修改"
+                    else
+                        red "❌ 写入 uuid 文件失败，且恢复原 sb.json 失败；备份保留在：${_sb_bak}"
+                    fi
                     menu_pause; continue
                 fi
                 export uuid="$_val"
@@ -14187,27 +14362,34 @@ edit_identity_menu() {
                 fi
                 if [ "$_nf" = "0" ] && ! refresh_sb_and_sub; then _nf=1; fi
                 if [ "$_nf" = "1" ]; then
-                    red "❌ UUID 修改后刷新失败，已回滚到原 UUID"
+                    local _rb_fail=0
                     if [ "$_had_uuid" = "1" ]; then
-                        sb_write_atomic "$SINGBOX_FOLDER_PATH/uuid" "$_old" 600 > /dev/null 2>&1 || true
+                        sb_write_atomic "$SINGBOX_FOLDER_PATH/uuid" "$_old" 600 > /dev/null 2>&1 || _rb_fail=1
                     else
-                        rm -f "$SINGBOX_FOLDER_PATH/uuid" 2> /dev/null || true
+                        rm -f "$SINGBOX_FOLDER_PATH/uuid" 2> /dev/null || _rb_fail=1
                     fi
                     export uuid="$_old"
                     if [ -n "$_sb_bak" ]; then
                         if mv -f "$_sb_bak" "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null; then
                             chmod 600 "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null || true
-                        else
-                            cp -p "$_sb_bak" "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null || true
+                        elif cp -p "$_sb_bak" "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null; then
+                            chmod 600 "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null || true
                             rm -f "$_sb_bak" 2> /dev/null || true
+                        else
+                            _rb_fail=1
                         fi
                     fi
                     if [ "$_need_ngx" = "1" ] && [ -x "$SB_NGINX_BIN" ]; then
-                        if setup_nginx_subscribe > /dev/null 2>&1; then
-                            nginx_restart > /dev/null 2>&1 || true
-                        fi
+                        setup_nginx_subscribe > /dev/null 2>&1 || _rb_fail=1
+                        nginx_restart > /dev/null 2>&1 || _rb_fail=1
                     fi
-                    refresh_sb_and_sub > /dev/null 2>&1 || true
+                    refresh_sb_and_sub > /dev/null 2>&1 || _rb_fail=1
+                    if [ "$_rb_fail" = "0" ]; then
+                        red "❌ UUID 修改后刷新失败，已回滚到原 UUID"
+                    else
+                        red "❌ UUID 修改后刷新失败，且回滚/恢复服务部分失败，请检查 uuid、sb.json 与 Nginx 配置"
+                        [ -n "$_sb_bak" ] && [ -e "$_sb_bak" ] && yellow "   原 sb.json 备份保留在：${_sb_bak}"
+                    fi
                     menu_pause; continue
                 fi
                 [ -n "$_sb_bak" ] && rm -f "$_sb_bak" 2> /dev/null || true
@@ -15408,11 +15590,11 @@ delete_rule_menu() {
     if ! jq --arg tag "$_tag" '
         def has_other_match:
             . as $r
-            | ["inbound","domain","domain_suffix","domain_keyword","domain_regex",
+            | ["inbound","ip_version","domain","domain_suffix","domain_keyword","domain_regex",
                "ip_cidr","ip_is_private","source_ip_cidr","source_ip_is_private",
                "port","port_range","source_port","source_port_range",
                "process_name","process_path","process_path_regex","package_name",
-               "user","user_id","protocol","network","clash_mode"]
+               "user","user_id","auth_user","protocol","network","clash_mode","client"]
             | any(.[]; . as $k | ($r[$k] != null));
         def strip_rs($t):
             if type != "object" then .
@@ -15769,9 +15951,9 @@ attach_socks5_proxy() {
              fi
              _conflict=$(jq -r --arg p "$_p" --arg tag "$_tag" '
                  [.route.rules[]?
-                  | select(.outbound != null and .outbound != $tag and .outbound != "direct"
-                           and ((.inbound // []) | index($p)))
-                  | .outbound]
+                  | select(((.inbound // []) | index($p)) != null)
+                  | select(.outbound != $tag and .outbound != "direct")
+                  | (.outbound // .action // "其他规则")]
                  | .[0] // empty' "$sbj" 2>/dev/null)
              if [ -n "$_conflict" ]; then
                  red "❌ ${_p} 附着失败：已被代理 '${_conflict}' 占用（一个协议只能附着到一个代理）"
@@ -16048,7 +16230,7 @@ submerge_load() {
     # 也就是说：只有 REPORT_MACHINE 没传或为空时，才回落到 name
     SUBMERGE_MACHINE="$(printf '%s' "$SUBMERGE_MACHINE" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
     if [ -z "$SUBMERGE_MACHINE" ]; then
-        SUBMERGE_MACHINE="$(cat "$SINGBOX_FOLDER_PATH/name" 2> /dev/null | tr -d '\r\n' | sed 's/-*$//')"
+        SUBMERGE_MACHINE="$(cat "$SINGBOX_FOLDER_PATH/name" 2> /dev/null | tr -d '\r\n' | sed 's/-$//')"
         [ -n "$SUBMERGE_MACHINE" ] || SUBMERGE_MACHINE="$(hostname 2> /dev/null | tr -cd 'A-Za-z0-9._-' 2> /dev/null)"
         [ -n "$SUBMERGE_MACHINE" ] || SUBMERGE_MACHINE="sb-node"
     fi
@@ -16092,6 +16274,9 @@ submerge_auto_enabled() {
 
 # 生成节点后自动上报（REPORT_FLAG=1 才动作；失败只提示，绝不影响节点生成）
 submerge_auto_report() {
+    # 已经在执行一次上报（例如 submerge_report 为补齐 jh.txt 触发了重新生成）时不再嵌套上报，
+    # 避免同一次命令把同一份节点 POST 两遍
+    [ "${SUBMERGE_IN_REPORT:-0}" = "1" ] && return 0
     submerge_auto_enabled || return 0
     submerge_load
     if [ -z "$SUBMERGE_BASE" ]; then
@@ -16432,7 +16617,10 @@ submerge_report() {
     # 节点文件不存在就先按当前配置重新生成一次
     if [ ! -s "$SINGBOX_FOLDER_PATH/jh.txt" ]; then
         yellow "未找到节点文件，正在按当前配置重新生成 jh.txt ..."
+        local _in_report_prev="${SUBMERGE_IN_REPORT:-0}"
+        SUBMERGE_IN_REPORT=1
         regenerate_links_and_sub > /dev/null 2>&1 || true
+        SUBMERGE_IN_REPORT="$_in_report_prev"
     fi
     if [ ! -s "$SINGBOX_FOLDER_PATH/jh.txt" ]; then
         red "❌ 节点文件为空：$SINGBOX_FOLDER_PATH/jh.txt"
@@ -16809,13 +16997,26 @@ submerge_configure() {
                     unset REPORT_EXCLUDE 2> /dev/null || true
                     green "✅ 已清空排除协议（改为全部上报）"
                 elif [ -n "$_in" ]; then
-                    _new_ex="$(printf '%s' "$_in" | tr -d '[:space:]')"
+                    local _old_ex="${SUBMERGE_EXCLUDE:-}" _raw_ex=""
+                    _raw_ex="$(printf '%s' "$_in" | tr -d '[:space:]')"
+                    SUBMERGE_EXCLUDE="$_raw_ex"
+                    _new_ex="$(submerge_exclude_list)"
+                    if [ -z "$_new_ex" ]; then
+                        SUBMERGE_EXCLUDE="$_old_ex"
+                        red "❌ 未识别到任何支持的协议：${_in}"
+                        yellow "   可用协议：${SUBMERGE_PROTOCOLS}"
+                        menu_pause; continue
+                    fi
                     if ! submerge_conf_set SUBMERGE_EXCLUDE "$_new_ex"; then
+                        SUBMERGE_EXCLUDE="$_old_ex"
                         red "❌ 写入排除协议失败：$SUBMERGE_CONF"
                         menu_pause; continue
                     fi
                     SUBMERGE_EXCLUDE="$_new_ex"
                     unset REPORT_EXCLUDE 2> /dev/null || true
+                    if [ "$_new_ex" != "$_raw_ex" ]; then
+                        yellow "  ⚠️ 已忽略未识别项并规范大小写/别名，生效值：${_new_ex}"
+                    fi
                     green "✅ 不上报的协议已更新：${SUBMERGE_EXCLUDE}"
                 else
                     purple "  未修改"
