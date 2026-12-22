@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================== 作者和版本信息 ==================
-VERSION="3.2.107(2026-12-22)"
+VERSION="3.2.108(2026-12-22)"
 AUTHOR="littleDoraemon"
 # ================== 作者和版本信息 结束 ==============
 
@@ -5144,9 +5144,17 @@ if [ "\$_ngx_managed" = "0" ] && [ -x "\$NGINX_BIN" ]; then
             fi
         fi
         if [ "\$_alive" = "0" ]; then
-            rm -f "\$NGINX_PID" 2>/dev/null
-            "\$NGINX_BIN" -p "\$NGINX_DIR/" -c conf/nginx.conf >/dev/null 2>&1
-            say "nginx: pid 文件存在但进程已消失，已重新启动"
+            # pid 文件里的 pid 可能已被系统复用；先找是否已有本项目 master 在跑，
+            # 有就写回真实 pid，避免每 2 分钟重复拉起第二个 nginx 抢端口
+            _m="\$(_ngx_master_pid)"
+            if [ -n "\$_m" ]; then
+                printf '%s\n' "\$_m" > "\$NGINX_PID" 2>/dev/null && chmod 600 "\$NGINX_PID" 2>/dev/null
+                say "nginx: pid 文件失效但进程仍在（pid=\${_m}），已写回 pid 文件"
+            else
+                rm -f "\$NGINX_PID" 2>/dev/null
+                "\$NGINX_BIN" -p "\$NGINX_DIR/" -c conf/nginx.conf >/dev/null 2>&1
+                say "nginx: pid 文件存在但进程已消失，已重新启动"
+            fi
         fi
     fi
 fi
@@ -5168,8 +5176,8 @@ fi
 # 进程探测走 pid 文件 + /proc（原来的 pgrep -f 会被管理员命令行误匹配，导致漏拉隧道）。
 if [ -s "$SINGBOX_FOLDER_PATH/argoport" ] \
     && { [ -s "$SINGBOX_FOLDER_PATH/argo" ] || [ -s "$SINGBOX_FOLDER_PATH/vlvm" ]; } \
-    && [ ! -f "$SINGBOX_FOLDER_PATH/tunnel.yml" ] \
-    && [ ! -f "$SINGBOX_FOLDER_PATH/sbargotoken" ]; then
+    && [ ! -s "$SINGBOX_FOLDER_PATH/tunnel.yml" ] \
+    && [ ! -s "$SINGBOX_FOLDER_PATH/sbargotoken" ]; then
     _adom=\$(cat "$SINGBOX_FOLDER_PATH/argo_domain" 2>/dev/null | tr -d '\r\n')
     case "\$_adom" in
         "" | *.trycloudflare.com) _atmp=1 ;;
@@ -5439,10 +5447,14 @@ sbbout() {
     mkdir -p "$LOGS_DIR" 2> /dev/null
 
         # 读取 .warp_config：文件存在表示 WARP 已启用，内容为 true/false 表示 YouTube 是否走 WARP
-        local warp_enabled=false need_youtube=false
+        # .warp_custom 存在表示用户通过分流菜单自行使用 wireguard-out：保留这些规则，不再按旧逻辑清理/重建
+        local warp_enabled=false need_youtube=false warp_custom=false
         if [ -s "$SINGBOX_FOLDER_PATH/.warp_config" ]; then
             warp_enabled=true
             need_youtube=$(cat "$SINGBOX_FOLDER_PATH/.warp_config")
+        fi
+        if [ -s "$SINGBOX_FOLDER_PATH/.warp_custom" ]; then
+            warp_custom=true
         fi
 
         # ✅ 只补 direct/block，保留已有的自定义出站：
@@ -5452,16 +5464,17 @@ sbbout() {
         #    rule_action#timeout），纯直连节点没有域名规则时，每条连接都要白等 300ms，
         #    日志里表现为 inbound→outbound 固定 350~430ms。resolve 保留，用于按 sbyx
         #    决定 IPv4/IPv6 解析策略。
-        if ! jq --arg sbyx "$sbyx" --argjson warp "$warp_enabled" --argjson need_youtube "$need_youtube" '
+        if ! jq --arg sbyx "$sbyx" --argjson warp "$warp_enabled" --argjson need_youtube "$need_youtube" --argjson warp_custom "$warp_custom" '
             .outbounds = ([{type: "direct", tag: "direct"}, {type: "block", tag: "block"}]
                           + [(.outbounds // [])[] | select(.tag != "direct" and .tag != "block")])
             | .route.final = (if ((.route.final // "") | length) > 0 then .route.final else "direct" end)
             | .route.rules = (
                 [(.route.rules // [])[] | select((.action // "") != "sniff" and (.action // "") != "resolve"
-                    and ( (.outbound // "") != "wireguard-out"
+                    and ( $warp_custom
+                          or (.outbound // "") != "wireguard-out"
                           or ((.rule_set // []) | length) == 0
                           or ([ (.rule_set // [])[]? | select(. != "netflix" and . != "openai" and . != "youtube") ] | length) > 0 ))]
-                + (if $warp and (((.outbounds // []) + (.endpoints // [])) | map(.tag) | index("wireguard-out")) then
+                + (if ($warp and ($warp_custom | not) and (((.outbounds // []) + (.endpoints // [])) | map(.tag) | index("wireguard-out"))) then
                       (if $need_youtube
                        then [{rule_set: ["netflix", "openai", "youtube"], outbound: "wireguard-out"}]
                        else [{rule_set: ["netflix", "openai"], outbound: "wireguard-out"}]
@@ -5745,7 +5758,7 @@ setup_nginx_subscribe() {
     #    只要不是 ippz=4 且服务器有全局 IPv6，就额外 listen [::]，
     #    否则 IPv6-only VPS（无公网 IPv4）上 CDN 回源（ws_cdn）/订阅端口对外不可达 → Connection refused 全不通
     local has_v6=false
-    if [ "${ippz:-}" != "4" ] && { [ "$v6_ok" = true ] || ip -6 addr show scope global 2>/dev/null | grep -q inet6; }; then
+    if [ "${ipzz:-${ippz:-}}" != "4" ] && { [ "$v6_ok" = true ] || ip -6 addr show scope global 2>/dev/null | grep -q inet6; }; then
         has_v6=true
     fi
 
@@ -6447,7 +6460,7 @@ install_argo_service_systemd() {
     # 检查 systemd 是否存在
     if ! command -v systemctl > /dev/null 2>&1; then
         red "系统未检测到 systemd，跳过 systemd 服务安装！"
-        return
+        return 1
     fi
 
     # 防注入：token 模式必须通过格式校验才能写进 systemd ExecStart
@@ -6557,7 +6570,7 @@ install_argo_service_openrc() {
     # 检查 openrc 是否存在
     if ! command -v rc-service > /dev/null 2>&1; then
         red "系统未检测到 openrc，跳过 openrc 服务安装！"
-        return
+        return 1
     fi
 
     # 防注入：token 会写进 /etc/init.d/argo，由 openrc 当作 shell 脚本执行，必须校验格式
@@ -7228,24 +7241,29 @@ EOF
     #      本机，节点必然不通。此时若有可用 v6 就改用 v6。
     #      - 显式 ippz=4：尊重用户选择，保留 v4，只告警
     #      - 自动：v4 命中 CDN 且有 v6 → 改用 v6；无 v6 → 保留 v4 并告警
-    #      - 查询失败（ip-api 不可达）不影响装机，按原逻辑继续
-    local _cdn_vendor=""
+    #      - 查询失败（ip-api 不可达）时用本地保留/CGNAT/CDN 地址段判断兜底
+    local _cdn_vendor="" _v4_issue=""
     if [ -n "$server_ip" ] && _is_valid_ipv4_strict "$server_ip"; then
         _cdn_vendor="$(_ip_cdn_vendor "$server_ip")" || _cdn_vendor=""
-        if [ -n "$_cdn_vendor" ]; then
-            debug_log "【调试】pick_server_ip_for_install：出口 IPv4 ${server_ip} 属于 ${_cdn_vendor}（CDN 厂商）"
+        _v4_issue="${_cdn_vendor:+${_cdn_vendor}（CDN 厂商）}"
+        # ip-api 不可达/限流时不能绕过 CDN/WARP 段判断：本地 CIDR 直接再筛一遍
+        if [ -z "$_v4_issue" ] && ! _ipv4_is_public "$server_ip"; then
+            _v4_issue="保留/私有或 CDN 地址段"
+        fi
+        if [ -n "$_v4_issue" ]; then
+            debug_log "【调试】pick_server_ip_for_install：出口 IPv4 ${server_ip} 被判定为 ${_v4_issue}"
             if [ "$ipzz_local" = "4" ]; then
-                yellow "⚠️ 出口 IPv4 ${server_ip} 属于 ${_cdn_vendor}（CDN 厂商），但已指定 ippz=4，仍按 IPv4 写入"
+                yellow "⚠️ 出口 IPv4 ${server_ip} 属于 ${_v4_issue}，但已指定 ippz=4，仍按 IPv4 写入"
                 debug_log "【调试】pick_server_ip_for_install：ippz=4 显式指定，保留 IPv4 ${server_ip}"
             elif [ -n "$v6_local" ] \
                 && _is_valid_ipv6_strict "$(strip_ip_brackets_all "$v6_local")" \
                 && _ipv6_is_global "$(strip_ip_brackets_all "$v6_local")"; then
-                yellow "⚠️ 出口 IPv4 ${server_ip} 属于 ${_cdn_vendor}（CDN 厂商），已改用 IPv6 ${v6_local}"
-                debug_log "【调试】pick_server_ip_for_install：v4 属于 CDN，改用 v6=${v6_local}"
+                yellow "⚠️ 出口 IPv4 ${server_ip} 属于 ${_v4_issue}，已改用 IPv6 ${v6_local}"
+                debug_log "【调试】pick_server_ip_for_install：v4 属于 ${_v4_issue}，改用 v6=${v6_local}"
                 server_ip="$(strip_ip_brackets_all "$v6_local")"
             else
-                yellow "⚠️ 出口 IPv4 ${server_ip} 属于 ${_cdn_vendor}（CDN 厂商），但本机没有可用 IPv6，仍沿用 IPv4"
-                debug_log "【调试】pick_server_ip_for_install：v4 属于 CDN 且无可用 v6，保留 IPv4 ${server_ip}"
+                yellow "⚠️ 出口 IPv4 ${server_ip} 属于 ${_v4_issue}，但本机没有可用 IPv6，仍沿用 IPv4"
+                debug_log "【调试】pick_server_ip_for_install：v4 属于 ${_v4_issue} 且无可用 v6，保留 IPv4 ${server_ip}"
             fi
         else
             white "  ▸ 出口 IPv4 ${server_ip} 未命中三大 CDN（Cloudflare/Fastly/Akamai），按原逻辑使用"
@@ -7508,7 +7526,7 @@ ins() {
     _ipres="$(check_ip_connectivity "$v46url" 2>/dev/null)"
     _ipv4="$(printf '%s' "${_ipres%%|*}" | tr -d '\r\n')"
     _ipv6="$(printf '%s' "${_ipres##*|}" | tr -d '\r\n')"
-    case "${ippz:-}" in
+    case "${ipzz:-${ippz:-}}" in
         4) _exit_ip="$_ipv4" ;;
         6) _exit_ip="$_ipv6" ;;
         *) _exit_ip="${_ipv4:-$_ipv6}" ;;
@@ -7542,7 +7560,7 @@ ins() {
     green "========= 安装参数 ========="
     # ---- 基础 ----
     green "  日志调试: ${DEBUG_FLAG:-0}"
-    green "  IP偏好: ${ippz:-自动}"
+    green "  IP偏好: ${ipzz:-${ippz:-自动}}"
     green "  出口 IP: ${_exit_ip:-自动检测}${_exit_label}${_exit_region}"
     green "  直连对外域名: ${_dh:-未设置}${_dhr}"
     if [ -n "$_dh_unknown" ]; then
@@ -7729,8 +7747,17 @@ ins() {
         # 否则会误判为“临时隧道”，把 tunnel.yml/tunnel.json/sbargotoken 与 argo 服务单元删掉。
         local _argo_domain_from_saved=0
         if [ -z "${ARGO_DOMAIN:-}" ] && [ -s "$SINGBOX_FOLDER_PATH/argo_domain" ]; then
-            ARGO_DOMAIN="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/argo_domain" 2> /dev/null)"
-            _argo_domain_from_saved=1
+            local _saved_argo_domain=""
+            _saved_argo_domain="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/argo_domain" 2> /dev/null)"
+            # 临时隧道也会把 trycloudflare 域名写进 argo_domain；它不是固定隧道域名，
+            # 否则原地 sb ins 会被当成“固定域名缺凭据”而误中止
+            case "$_saved_argo_domain" in
+                *.trycloudflare.com | api.trycloudflare.com) _saved_argo_domain="" ;;
+            esac
+            if [ -n "$_saved_argo_domain" ]; then
+                ARGO_DOMAIN="$_saved_argo_domain"
+                _argo_domain_from_saved=1
+            fi
         fi
         if [ -z "${ARGO_AUTH:-}" ]; then
             if [ -s "$SINGBOX_FOLDER_PATH/sbargotoken" ]; then
@@ -7762,12 +7789,6 @@ ins() {
                 kill "$_old_argo_pid" 2> /dev/null || true
             fi
             rm -f "$LOGS_DIR/argo.pid" 2> /dev/null || true
-            # 另一种固定模式的残留凭据清理掉，避免后续模式判断/菜单状态被旧文件干扰
-            if [ "$ARGO_MODE" = "json" ]; then
-                rm -f "$SINGBOX_FOLDER_PATH/sbargotoken" 2> /dev/null || true
-            else
-                rm -f "$SINGBOX_FOLDER_PATH/tunnel.yml" "$SINGBOX_FOLDER_PATH/tunnel.json" 2> /dev/null || true
-            fi
 
             if [ "${DEBUG_FLAG:-0}" = "1" ]; then
                 _systemctl_path="$(command -v systemctl 2> /dev/null || true)"
@@ -7806,6 +7827,13 @@ ins() {
                     red "❌ 写入 Argo token 文件失败：$SINGBOX_FOLDER_PATH/sbargotoken"
                     return 1
                 fi
+            fi
+            # 旧模式的残留凭据等到新配置和模式文件都写成功后再清理：服务启动/写入失败时
+            # 不先删掉原来还能用的凭据，避免两种凭据同时丢失
+            if [ "$ARGO_MODE" = "json" ]; then
+                rm -f "$SINGBOX_FOLDER_PATH/sbargotoken" 2> /dev/null || true
+            else
+                rm -f "$SINGBOX_FOLDER_PATH/tunnel.yml" "$SINGBOX_FOLDER_PATH/tunnel.json" 2> /dev/null || true
             fi
         else
             # 临时 Argo（trycloudflare）：清掉上一轮固定隧道残留，避免旧固定服务继续运行/开机自启，
@@ -8121,9 +8149,9 @@ argo_tunnel_alive() {
     [ -n "$_bin" ] || return 1
     # 必须与当前配置的隧道模式一致（固定 JSON / 固定 Token / 临时 URL），
     # 不能只看「有 cloudflared 进程」：旧模式的残留进程或别的 tunnel 都不能算当前隧道存活
-    if [ -f "$SINGBOX_FOLDER_PATH/tunnel.yml" ]; then
+    if [ -s "$SINGBOX_FOLDER_PATH/tunnel.yml" ]; then
         _mode="json"
-    elif [ -f "$SINGBOX_FOLDER_PATH/sbargotoken" ]; then
+    elif [ -s "$SINGBOX_FOLDER_PATH/sbargotoken" ]; then
         _mode="token"
     elif [ -s "$SINGBOX_FOLDER_PATH/argoport" ]; then
         _mode="temp"
@@ -8218,7 +8246,7 @@ show_sub_url() {
         _si_res="$(check_ip_connectivity "${v46url:-https://icanhazip.com}" 2> /dev/null)"
         _si4="$(printf '%s' "${_si_res%%|*}" | tr -d ' \r\n')"
         _si6="$(printf '%s' "${_si_res##*|}" | tr -d ' \r\n')"
-        case "${ippz:-}" in
+        case "${ipzz:-${ippz:-}}" in
             4) _si="$_si4" ;;
             6) _si="$_si6" ;;
             *) _si="${_si4:-$_si6}" ;;
@@ -9470,7 +9498,7 @@ argorestart() {
     # 边缘连接数与其他安装路径同源，统一由顶部常量 ARGO_HA_CONNECTIONS 控制
     local _argo_ha=""
     _argo_ha="$(argo_ha_flag)"
-    local _apid=""
+    local _apid="" _argo_temp=0
 
     # 1️⃣ JSON 固定隧道（最高优先级）
     if [ -s "$SINGBOX_FOLDER_PATH/tunnel.yml" ]; then
@@ -9492,6 +9520,7 @@ argorestart() {
         printf '%s\n' "$_apid" > "$LOGS_DIR/argo.pid" 2> /dev/null
     # 3️⃣ 临时 Argo（trycloudflare，_aport 已在杀进程前校验）
     else
+        _argo_temp=1
         ARGO_LOG_OFF="$(wc -c < "$LOGS_DIR/argo.log" 2> /dev/null || echo 0)"
         nohup "$SINGBOX_FOLDER_PATH/cloudflared" tunnel \
             --url "http://localhost:${_aport}" \
@@ -9506,6 +9535,18 @@ argorestart() {
         rm -f "$LOGS_DIR/argo.pid" 2> /dev/null
         red "❌ cloudflared 启动后立即退出，请查看：$LOGS_DIR/argo.log"
         return 1
+    fi
+    # 临时隧道每次启动都会换 trycloudflare 域名：必须等新域名并重建节点/订阅，
+    # 否则调用方（sb res / 服务菜单重启）会报成功，但节点仍指向已经失效的旧域名
+    if [ "$_argo_temp" = "1" ]; then
+        if ! wait_and_check_argo "临时"; then
+            red "❌ 临时 Argo 隧道未能获取新域名，节点/订阅仍为旧域名，请查看：$LOGS_DIR/argo.log"
+            return 1
+        fi
+        if ! regenerate_links_and_sub > /dev/null 2>&1; then
+            red "❌ 临时 Argo 域名已更新（${ARGO_DOMAIN:-未知}），但节点/订阅重新生成失败，请稍后执行 sb sub"
+            return 1
+        fi
     fi
     return 0
 }
@@ -9930,7 +9971,7 @@ refresh_install_cmd() {
     local _f="$SINGBOX_FOLDER_PATH/install_cmd.txt" _t=""
     [ -n "${SINGBOX_FOLDER_PATH:-}" ] || return 0
     { [ -s "$_f" ] || [ -s "$SINGBOX_FOLDER_PATH/sb.json" ]; } || return 0
-    _t="$SINGBOX_FOLDER_PATH/.install_cmd.new"
+    _t="$SINGBOX_FOLDER_PATH/.install_cmd.new.$$"
     _SB_CMD_OUT="$_t" record_install_cmd "" 2> /dev/null || { _SB_CMD_OUT=""; rm -f "$_t"; return 0; }
     _SB_CMD_OUT=""
     [ -s "$_t" ] || { rm -f "$_t"; return 0; }
@@ -11963,7 +12004,7 @@ edit_ports_menu() {
         _old_port="$(read_port_file "$_file")"
         if [ -n "$_need_argo" ]; then
             # Argo 端口：更新 tunnel.yml 回源端口 + nginx 监听 + 重启 cloudflared
-            local _bak="" _old_argo_env="${argo_pt:-}" _is_temp=0
+            local _bak="" _old_argo_env="${argo_pt:-}"
             _bak=""
             if [ -s "$SINGBOX_FOLDER_PATH/tunnel.yml" ]; then
                 _bak="${SINGBOX_FOLDER_PATH}/tunnel.yml.bak.$$"
@@ -11979,8 +12020,6 @@ edit_ports_menu() {
                 fi
             elif [ -s "$SINGBOX_FOLDER_PATH/sbargotoken" ]; then
                 yellow "⚠️ 当前为 Token 固定隧道：还需到 Cloudflare 控制台把 Public Hostname 的回源端口改为 ${_port}，否则 Argo 节点仍会 502"
-            else
-                _is_temp=1
             fi
             if ! sb_write_atomic "$SINGBOX_FOLDER_PATH/argoport" "$_port"; then
                 [ -n "$_bak" ] && mv -f "$_bak" "$SINGBOX_FOLDER_PATH/tunnel.yml" 2> /dev/null || true
@@ -12011,19 +12050,6 @@ edit_ports_menu() {
                 [ -n "$_bak" ] && rm -f "$_bak" 2> /dev/null || true
                 red "❌ Argo 服务重启失败；端口已写入但 Argo 隧道未更新，请检查上方提示/日志"
                 menu_pause; continue
-            fi
-            if [ "$_is_temp" = "1" ]; then
-                # 临时隧道重启会换 trycloudflare 域名：必须等新域名并重建节点/订阅
-                if ! wait_and_check_argo "临时"; then
-                    [ -n "$_bak" ] && rm -f "$_bak" 2> /dev/null || true
-                    red "❌ Argo 临时隧道未能就绪，节点/订阅仍为旧域名，请查看上方提示"
-                    menu_pause; continue
-                fi
-                if ! regenerate_links_and_sub > /dev/null 2>&1; then
-                    [ -n "$_bak" ] && rm -f "$_bak" 2> /dev/null || true
-                    red "❌ Argo 域名已变化，但节点/订阅重新生成失败，请稍后执行 sb sub"
-                    menu_pause; continue
-                fi
             fi
             [ -n "$_bak" ] && rm -f "$_bak" 2> /dev/null || true
             green "✅ Argo 端口修改操作已完成！新端口: ${_port}"
@@ -12605,7 +12631,7 @@ edit_snis_menu() {
                     red "❌ 写入 vl_sni 文件失败，VLESS 伪装域名未修改"; menu_pause; continue
                 fi
                 if [ -s "$SINGBOX_FOLDER_PATH/sb.json" ]; then
-                    if ! jq --arg v "$_val" '(.inbounds[]? | select(.tag == "vless-reality-vision-sb")) .tls.server_name = $v | (.inbounds[]? | select(.tag == "vless-reality-vision-sb")) .tls.reality.handshake.server = $v' \
+                    if ! jq --arg v "$_val" 'if any(.inbounds[]?; .tag == "vless-reality-vision-sb") then ((.inbounds[] | select(.tag == "vless-reality-vision-sb")) .tls.server_name = $v | (.inbounds[] | select(.tag == "vless-reality-vision-sb")) .tls.reality.handshake.server = $v) else error("inbound not found: vless-reality-vision-sb") end' \
                         "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
                         || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
                         rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
@@ -12633,7 +12659,7 @@ edit_snis_menu() {
                     red "❌ 写入 vl_sni_pt 文件失败，VLESS 伪装端口未修改"; menu_pause; continue
                 fi
                 if [ -s "$SINGBOX_FOLDER_PATH/sb.json" ]; then
-                    if ! jq --argjson p "$_val" '(.inbounds[]? | select(.tag == "vless-reality-vision-sb")) .tls.reality.handshake.server_port = $p' \
+                    if ! jq --argjson p "$_val" 'if any(.inbounds[]?; .tag == "vless-reality-vision-sb") then (.inbounds[] | select(.tag == "vless-reality-vision-sb")) .tls.reality.handshake.server_port = $p else error("inbound not found: vless-reality-vision-sb") end' \
                         "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
                         || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
                         rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
@@ -12680,7 +12706,7 @@ edit_snis_menu() {
                     red "❌ 写入 any_sni 文件失败，AnyTLS 伪装域名未修改"; menu_pause; continue
                 fi
                 if [ -s "$SINGBOX_FOLDER_PATH/sb.json" ]; then
-                    if ! jq --arg v "$_val" '(.inbounds[]? | select(.tag == "anytls-sb")) .tls.server_name = $v' \
+                    if ! jq --arg v "$_val" 'if any(.inbounds[]?; .tag == "anytls-sb") then (.inbounds[] | select(.tag == "anytls-sb")) .tls.server_name = $v else error("inbound not found: anytls-sb") end' \
                         "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
                         || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
                         rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
@@ -13211,7 +13237,7 @@ edit_argo_protocol_menu() {
                         menu_pause; continue
                     fi
                     green "✅ 已加入 Argo：Vmess-WS-TLS"
-                    if [ ! -f "$SINGBOX_FOLDER_PATH/tunnel.yml" ] && [ ! -f "$SINGBOX_FOLDER_PATH/sbargotoken" ] && [ ! -s "$SINGBOX_FOLDER_PATH/argoport" ]; then
+                    if [ ! -s "$SINGBOX_FOLDER_PATH/tunnel.yml" ] && [ ! -s "$SINGBOX_FOLDER_PATH/sbargotoken" ] && [ ! -s "$SINGBOX_FOLDER_PATH/argoport" ]; then
                         yellow "⚠️ 尚未配置 Argo 隧道，请到 [4][4] 选择固定/临时隧道并填写凭据"
                     fi
                 fi
@@ -13236,7 +13262,7 @@ edit_argo_protocol_menu() {
                         menu_pause; continue
                     fi
                     green "✅ 已加入 Argo：Trojan-WS-TLS"
-                    if [ ! -f "$SINGBOX_FOLDER_PATH/tunnel.yml" ] && [ ! -f "$SINGBOX_FOLDER_PATH/sbargotoken" ] && [ ! -s "$SINGBOX_FOLDER_PATH/argoport" ]; then
+                    if [ ! -s "$SINGBOX_FOLDER_PATH/tunnel.yml" ] && [ ! -s "$SINGBOX_FOLDER_PATH/sbargotoken" ] && [ ! -s "$SINGBOX_FOLDER_PATH/argoport" ]; then
                         yellow "⚠️ 尚未配置 Argo 隧道，请到 [4][4] 选择固定/临时隧道并填写凭据"
                     fi
                 fi
@@ -13261,7 +13287,7 @@ edit_argo_protocol_menu() {
                         menu_pause; continue
                     fi
                     green "✅ 已加入 Argo：Vless-WS-TLS"
-                    if [ ! -f "$SINGBOX_FOLDER_PATH/tunnel.yml" ] && [ ! -f "$SINGBOX_FOLDER_PATH/sbargotoken" ] && [ ! -s "$SINGBOX_FOLDER_PATH/argoport" ]; then
+                    if [ ! -s "$SINGBOX_FOLDER_PATH/tunnel.yml" ] && [ ! -s "$SINGBOX_FOLDER_PATH/sbargotoken" ] && [ ! -s "$SINGBOX_FOLDER_PATH/argoport" ]; then
                         yellow "⚠️ 尚未配置 Argo 隧道，请到 [4][4] 选择固定/临时隧道并填写凭据"
                     fi
                 fi
@@ -14565,12 +14591,12 @@ _ip_cdn_vendor() {
 
 # 自动检测出口 IP
 # 参数：4 = 仅 IPv4 / 6 = 仅 IPv6 / 空 = 自动（优先 IPv4，无 v4 再退回 v6）
-# 语义与安装时的 ippz 一致，不按「当前 server_ip 的地址族」猜。
+# 语义与安装时的 ipzz/ippz 一致，不按「当前 server_ip 的地址族」猜。
 # 自动模式下若 v4 属于三大 CDN，说明 v4 出口被代理，改用 v6（提示打到 stderr）。
 _detect_server_ip() {
     # 注意用 ${1-...} 而不是 ${1:-...}：调用方显式传空串表示「自动」，
     # 不能被历史环境里的 ippz=4/6 悄悄覆盖成仅 IPv4/IPv6。
-    local _pref="${1-${ippz:-}}"
+    local _pref="${1-${ipzz:-${ippz:-}}}"
     local _res="" _v4="" _v6="" _vendor=""
     _res="$(check_ip_connectivity "https://icanhazip.com" 2> /dev/null)"
     _v4="$(printf '%s' "$_res" | cut -d'|' -f1 | tr -d ' \r\n')"
@@ -14579,6 +14605,7 @@ _detect_server_ip() {
         4)
             _is_valid_ipv4_strict "$_v4" || return 1
             _vendor="$(_ip_cdn_vendor "$_v4")" || _vendor=""
+            [ -n "$_vendor" ] || _ipv4_is_public "$_v4" || _vendor="保留/私有或 CDN 地址段"
             if [ -n "$_vendor" ]; then
                 yellow "  ⚠️ 出口 IPv4 ${_v4} 属于 ${_vendor}（CDN 厂商），用它当节点地址客户端会连到 CDN 边缘节点" >&2
             fi
@@ -14593,6 +14620,7 @@ _detect_server_ip() {
             if _is_valid_ipv4_strict "$_v4"; then
                 # v4 是 CDN 的地址 → 说明 v4 出口被代理了，优先改用 v6
                 _vendor="$(_ip_cdn_vendor "$_v4")" || _vendor=""
+                [ -n "$_vendor" ] || _ipv4_is_public "$_v4" || _vendor="保留/私有或 CDN 地址段"
                 if [ -n "$_vendor" ] && _is_valid_ipv6_strict "$_v6"; then
                     yellow "  ⚠️ 出口 IPv4 ${_v4} 属于 ${_vendor}（CDN 厂商），已改用 IPv6 ${_v6}" >&2
                     printf '%s' "$_v6"
@@ -14907,6 +14935,11 @@ follow_log_menu() {
     done
 }
 
+# 诊断包输出前脱敏：UUID（订阅地址 / ws 路径里的凭据）与 32 位十六进制凭据统一替换
+_diag_redact() {
+    sed -E 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<uuid>/g; s/[0-9a-fA-F]{32}/<uuid>/g'
+}
+
 # 一键诊断包：把排查「异常/停止」要看的东西收进一个文件，方便直接发出来
 gen_diag_bundle() {
     local _ts _out _u _lf _pstat _oom
@@ -14954,11 +14987,11 @@ gen_diag_bundle() {
                     tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null
                     echo
                 fi
-            done | sed 's/--token[= ][^ ]*/--token ***/g')"
+            done | sed 's/--token[= ][^ ]*/--token ***/g' | _diag_redact)"
         fi
         if [ -z "$_pstat" ] && command -v ps > /dev/null 2>&1; then
             _pstat="$(ps -ef 2>/dev/null | grep -E 'sing-box|cloudflared|nginx' | grep -v '[g]rep' \
-                | sed 's/--token[= ][^ ]*/--token ***/g')"
+                | sed 's/--token[= ][^ ]*/--token ***/g' | _diag_redact)"
         fi
         if [ -n "$_pstat" ]; then
             printf '%s\n' "$_pstat"
@@ -14993,7 +15026,7 @@ gen_diag_bundle() {
         for _lf in singbox.log argo.log stop_reason.log watchdog.log argo-regen.log supervise-singbox.log supervise-argo.log; do
             echo "--- tail 60: logs/$_lf ---"
             if [ -s "$LOGS_DIR/$_lf" ]; then
-                tail -n 60 "$LOGS_DIR/$_lf" | sed "s/$(printf '\033')\[[0-9;?]*[A-Za-z]//g"
+                tail -n 60 "$LOGS_DIR/$_lf" | sed "s/$(printf '\033')\[[0-9;?]*[A-Za-z]//g" | _diag_redact
             else
                 echo "（空 / 不存在）"
             fi
@@ -15002,7 +15035,7 @@ gen_diag_bundle() {
         for _lf in error.log access.log; do
             echo "--- tail 40: nginx/logs/$_lf ---"
             if [ -s "$SB_NGINX_LOGS_DIR/$_lf" ]; then
-                tail -n 40 "$SB_NGINX_LOGS_DIR/$_lf"
+                tail -n 40 "$SB_NGINX_LOGS_DIR/$_lf" | _diag_redact
             else
                 echo "（空 / 不存在）"
             fi
@@ -15012,7 +15045,7 @@ gen_diag_bundle() {
         if command -v journalctl > /dev/null 2>&1; then
             for _u in sb argo "$SB_NGINX_SVC"; do
                 echo "--- journalctl -u $_u -n 60 ---"
-                journalctl -u "$_u" --no-pager -n 60 2>/dev/null || echo "（无记录）"
+                { journalctl -u "$_u" --no-pager -n 60 2>/dev/null || echo "（无记录）"; } | _diag_redact
                 echo ""
             done
         fi
@@ -15132,10 +15165,18 @@ rt_rule_set_url() {
     esac
 }
 
+# 标记用户已在分流菜单里使用 wireguard-out：下次安装 sbbout 不再按旧 WARP 解锁逻辑清理这些规则
+rt_mark_custom_warp() {
+    ( umask 077; : > "$SINGBOX_FOLDER_PATH/.warp_custom" ) 2> /dev/null
+}
+
 # 确保 wireguard-out (WARP) endpoint 存在（默认分流出口，参照 lwsb endpoints.json）
 rt_ensure_wireguard() {
     local sbj="$SINGBOX_FOLDER_PATH/sb.json"
-    jq -e '.endpoints[]? | select(.tag == "wireguard-out")' "$sbj" > /dev/null 2>&1 && return 0
+    if jq -e '.endpoints[]? | select(.tag == "wireguard-out")' "$sbj" > /dev/null 2>&1; then
+        rt_mark_custom_warp || return 1
+        return 0
+    fi
     jq '.endpoints = (.endpoints // []) + [{
             type: "wireguard",
             tag: "wireguard-out",
@@ -15149,7 +15190,8 @@ rt_ensure_wireguard() {
                 allowed_ips: ["0.0.0.0/0", "::/0"],
                 reserved: [78, 135, 76]
             }]
-        }]' "$sbj" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"
+        }]' "$sbj" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp" || return 1
+    rt_mark_custom_warp
 }
 
 # 确保 route.rule_set 中已定义该 tag 的远程规则集
@@ -15519,6 +15561,12 @@ add_rule_menu() {
         fi
         _out_choice=$((10#$_out_choice))
         selected_out="${out_tags[$((_out_choice-1))]}"
+    fi
+    if [ "$selected_out" = "wireguard-out" ]; then
+        if ! rt_mark_custom_warp; then
+            red "❌ 标记 WARP 分流规则失败，分流规则未添加"
+            menu_pause; return
+        fi
     fi
 
     # 注入 rule_set 定义（本脚本默认不预置，需按需添加）
@@ -16213,7 +16261,8 @@ submerge_load() {
         submerge_conf_set SUBMERGE_SOURCE "$REPORT_SOURCE"
     fi
     if [ -n "${REPORT_EXCLUDE:-}" ]; then
-        _re="$(printf '%s' "$REPORT_EXCLUDE" | tr -d '[:space:]')"
+        # 空格/换行也当分隔符（REPORT_EXCLUDE="vless vmess" 不能粘成 vlessvmess 后被当未知协议丢弃）
+        _re="$(printf '%s' "$REPORT_EXCLUDE" | tr '[:space:]' ',' | sed 's/,,*/,/g; s/^,//; s/,$//')"
         if [ -n "$_re" ]; then
             SUBMERGE_EXCLUDE="$_re"
             submerge_conf_set SUBMERGE_EXCLUDE "$_re"
@@ -16765,14 +16814,16 @@ submerge_preview() {
         _view="$_tmpf"
     fi
     _b64="$(submerge_b64_file "$_view")"
+    if [ -z "$_b64" ]; then
+        [ -n "$_tmpf" ] && rm -f "$_tmpf" 2> /dev/null
+        red "❌ base64 编码失败（缺 openssl / base64？或排除后没有可上报节点）"
+        return 1
+    fi
     echo "--------- 上报预览 ---------"
     green "  节点文件：$SINGBOX_FOLDER_PATH/jh.txt"
     purple "  节点条数：$(grep -c . "$_view" 2> /dev/null) 条$([ -n "$_ex" ] && printf '（原始 %s 条，已排除 %s）' "$_total" "$_ex")"
     purple "  base64 长度：${#_b64} 字节（上限 524288）"
-    _purl="${SUBMERGE_BASE%/}/api/v1/report/$(submerge_urlencode "$SUBMERGE_MACHINE")"
-    if [ -n "${SUBMERGE_SOURCE:-}" ] && [ "$SUBMERGE_SOURCE" != "default" ]; then
-        _purl="${_purl}?source=$(submerge_urlencode "$SUBMERGE_SOURCE")"
-    fi
+    _purl="$(submerge_target_url)"
     purple "  上报 URL：${_purl}"
     purple "  不上报　：${_ex:-（不过滤，全部上报）}"
     echo ""
