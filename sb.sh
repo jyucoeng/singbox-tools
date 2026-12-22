@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================== 作者和版本信息 ==================
-VERSION="3.2.111(2026-12-22)"
+VERSION="3.2.112(2026-12-22)"
 AUTHOR="littleDoraemon"
 # ================== 作者和版本信息 结束 ==============
 
@@ -638,6 +638,7 @@ install_deps() {
 
         # 等待 apt/dpkg 锁（避免死等；默认 180s，可用 APT_LOCK_WAIT 覆盖）
         local max_wait="${APT_LOCK_WAIT:-180}"
+        case "$max_wait" in '' | *[!0-9]*) max_wait=180 ;; esac
         local waited=0
         # 全新最小 Debian 可能尚未安装 psmisc（fuser 来自 psmisc），此时交给 apt 自己的锁等待超时
         if command -v fuser > /dev/null 2>&1; then
@@ -1622,7 +1623,7 @@ install_nginx_pkg() {
         for _attempt in 1 2; do
             rm -f "$tmp" 2> /dev/null
             yellow "    下载源: $_url (第 ${_attempt} 次)"
-            (curl -fLo "$tmp" -# --connect-timeout 5 --max-time 120 --retry 2 --retry-delay 2 --retry-all-errors "$_url") \
+            (curl -fLo "$tmp" -# --connect-timeout 5 --max-time 120 --retry 2 --retry-delay 2 "$_url") \
                 || {
                     if command -v wget > /dev/null 2>&1; then
                         # --dns-timeout/--read-timeout 为 GNU wget 专有参数，BusyBox wget 会直接报错
@@ -2785,13 +2786,13 @@ prepare_argo_credentials() {
         local _tjs="${_tj}.tmp.$$" _tys="${_ty}.tmp.$$"
         local _tjb="${_tj}.bak.$$" _tyb="${_ty}.bak.$$" _tj_old=0 _ty_old=0
         #❗ 如果 ARGO_AUTH 里的 JSON 含有 \n、\r、\uXXXX 之类，echo 在某些 shell/实现里可能会解释转义，导致 tunnel.json 内容被破坏。 改法：用 printf 更可靠
-        if ! printf '%s' "$auth" > "$_tjs" 2> /dev/null || ! chmod 600 "$_tjs" 2> /dev/null; then
+        if ! ( umask 077; printf '%s' "$auth" > "$_tjs" ) 2> /dev/null || ! chmod 600 "$_tjs" 2> /dev/null; then
             rm -f "$_tjs" "$_tys" 2> /dev/null
             red "❌ 写入 tunnel.json 临时文件失败，原凭据未改动"
             return 1
         fi
         # 生成 tunnel.yml（对齐 s4.sh）
-        if ! cat > "$_tys" << EOF
+        if ! ( umask 077; cat > "$_tys" << EOF
 tunnel: $tunnel_id
 credentials-file: $SINGBOX_FOLDER_PATH/tunnel.json
 protocol: http2
@@ -2803,7 +2804,7 @@ ingress:
       noTLSVerify: true
   - service: http_status:404
 EOF
-        then
+        ); then
             rm -f "$_tjs" "$_tys" 2> /dev/null
             red "❌ 生成 tunnel.yml 失败，原凭据未改动"
             return 1
@@ -3229,12 +3230,12 @@ dl_fetch_url() {
     [ -n "$_accept" ] && _hdr=(-H "$_accept")
     rm -f "$_dest" 2> /dev/null
     if curl -fLo "$_dest" -# "${_hdr[@]}" --connect-timeout "$_ct" --max-time "$SB_DL_MAX_TIME" \
-        --retry 2 --retry-delay 2 --retry-all-errors "$_url" 2> /dev/null && dl_result_ok "$_dest"; then
+        --retry 2 --retry-delay 2 "$_url" 2> /dev/null && dl_result_ok "$_dest"; then
         return 0
     fi
     rm -f "$_dest" 2> /dev/null
     if curl -fLo "$_dest" -# "${_hdr[@]}" -6 --connect-timeout "$_ct" --max-time "$SB_DL_MAX_TIME" \
-        --retry 1 --retry-delay 2 --retry-all-errors "$_url" 2> /dev/null && dl_result_ok "$_dest"; then
+        --retry 1 --retry-delay 2 "$_url" 2> /dev/null && dl_result_ok "$_dest"; then
         return 0
     fi
     rm -f "$_dest" 2> /dev/null
@@ -4190,10 +4191,27 @@ installsb() {
         red "❌ UUID 初始化失败，已中止安装"
         return 1
     }
+    # 显式传入的 SNI 先校验再落盘，避免把非法域名写进配置/节点链接
+    local _sn _snv
+    for _sn in hy_sni vl_sni tu_sni any_sni; do
+        _snv="${!_sn}"
+        if ! is_valid_domain "$_snv"; then
+            red "❌ SNI 参数非法：${_sn}=${_snv:-空}（必须是合法域名）"
+            return 1
+        fi
+    done
     write2SingboxFolders || {
         red "❌ 写入配置失败（请检查磁盘空间/权限），已中止安装"
         return 1
     }
+    # 落盘后的有效值同样必须合法（覆盖旧版本可能遗留的非法 SNI 文件）
+    for _sn in hy_sni vl_sni tu_sni any_sni; do
+        _snv="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/$_sn" 2> /dev/null)"
+        if ! is_valid_domain "$_snv"; then
+            red "❌ SNI 文件内容非法：$SINGBOX_FOLDER_PATH/${_sn}（${_snv:-空}，必须是合法域名）"
+            return 1
+        fi
+    done
     # 落盘值回读：未显式传入时 write2SingboxFolders 会保留已有文件，
     # 后面生成 sb.json 必须用同一份值（否则文件是自定义 SNI、配置却写成默认）
     [ -s "$SINGBOX_FOLDER_PATH/vl_sni" ] \
@@ -4424,7 +4442,7 @@ installsb() {
         debug_log " [调试] VLESS-Reality-Vision端口已写入文件：$SINGBOX_FOLDER_PATH/port_vlr"
 
         if [ ! -f "$SINGBOX_FOLDER_PATH/reality.key" ]; then
-            if ! "$SINGBOX_FOLDER_PATH/sing-box" generate reality-keypair > "$SINGBOX_FOLDER_PATH/reality.key" 2> /dev/null \
+            if ! ( umask 077; "$SINGBOX_FOLDER_PATH/sing-box" generate reality-keypair > "$SINGBOX_FOLDER_PATH/reality.key" 2> /dev/null ) \
                 || [ ! -s "$SINGBOX_FOLDER_PATH/reality.key" ]; then
                 rm -f "$SINGBOX_FOLDER_PATH/reality.key" 2> /dev/null
                 red "❌ 生成 Reality 密钥对失败，已中止安装"
@@ -4609,13 +4627,17 @@ low_mem_tune() {
 
     # journald：限制持久化与运行时占用（768MB 盘上尤其重要）
     if [ -d /etc/systemd/journald.conf.d ] || mkdir -p /etc/systemd/journald.conf.d 2> /dev/null; then
-        cat > /etc/systemd/journald.conf.d/99-sb-lowmem.conf << 'EOF'
+        if cat > /etc/systemd/journald.conf.d/99-sb-lowmem.conf << 'EOF'
 [Journal]
 SystemMaxUse=16M
 RuntimeMaxUse=8M
 EOF
-        systemctl restart systemd-journald > /dev/null 2>&1 || true
-        green "  ✓ journald 上限已收紧（SystemMaxUse=16M）"
+        then
+            systemctl restart systemd-journald > /dev/null 2>&1 || true
+            green "  ✓ journald 上限已收紧（SystemMaxUse=16M）"
+        else
+            yellow "  ⚠ journald 配置写入失败（已跳过）"
+        fi
     fi
 
     # apt 每日更新：小机器上跑一次 dpkg 就可能把 sing-box 顶进 OOM
@@ -5515,7 +5537,7 @@ maybe_refresh_log_rotate() {
 sbbout() {
     if [ -e "$SINGBOX_FOLDER_PATH/sb.json" ]; then
     local sbj="$SINGBOX_FOLDER_PATH/sb.json"
-    local tmpj="$SINGBOX_FOLDER_PATH/.sb.tmp"
+    local tmpj="$SINGBOX_FOLDER_PATH/.sb.tmp.$$"
     mkdir -p "$LOGS_DIR" 2> /dev/null
 
         # 读取 .warp_config：文件存在表示 WARP 已启用，内容为 true/false 表示 YouTube 是否走 WARP
@@ -5536,7 +5558,7 @@ sbbout() {
         #    rule_action#timeout），纯直连节点没有域名规则时，每条连接都要白等 300ms，
         #    日志里表现为 inbound→outbound 固定 350~430ms。resolve 保留，用于按 sbyx
         #    决定 IPv4/IPv6 解析策略。
-        if ! jq --arg sbyx "$sbyx" --argjson warp "$warp_enabled" --argjson need_youtube "$need_youtube" --argjson warp_custom "$warp_custom" '
+        if ! ( umask 077; jq --arg sbyx "$sbyx" --argjson warp "$warp_enabled" --argjson need_youtube "$need_youtube" --argjson warp_custom "$warp_custom" '
             .outbounds = ([{type: "direct", tag: "direct"}, {type: "block", tag: "block"}]
                           + [(.outbounds // [])[] | select(.tag != "direct" and .tag != "block")])
             | .route.final = (if ((.route.final // "") | length) > 0 then .route.final else "direct" end)
@@ -5555,7 +5577,7 @@ sbbout() {
                    end)
                 + [{action: "resolve", strategy: $sbyx}]
               )
-        ' "$sbj" > "$tmpj" || ! sbj_save "$tmpj"; then
+        ' "$sbj" > "$tmpj" ) || ! sbj_save "$tmpj"; then
             red "❌ sb.json 更新失败，已保留原配置并中止启动"
             rm -f "$tmpj" 2> /dev/null || true
             return 1
@@ -5895,7 +5917,7 @@ EOF
     # --------- ws 反代（固定 Argo 同域名下可代理节点） ---------
 EOF
 
-    if [ -n "$vm_port" ] && [ -n "$uuid" ]; then
+    if [ -n "$vm_port" ] && [ -n "$uuid" ] && argo_proto_enabled vmess; then
         cat >> "$_conf_new" << EOF
     location /${uuid}-vm {
         proxy_pass http://127.0.0.1:${vm_port};
@@ -5909,7 +5931,7 @@ ${_ws_extra}
 EOF
     fi
 
-    if [ -n "$vl_port" ] && [ -n "$uuid" ]; then
+    if [ -n "$vl_port" ] && [ -n "$uuid" ] && argo_proto_enabled vless; then
         cat >> "$_conf_new" << EOF
     location /${uuid}-vl {
         proxy_pass http://127.0.0.1:${vl_port};
@@ -5923,7 +5945,7 @@ ${_ws_extra}
 EOF
     fi
 
-    if [ -n "$tr_port" ] && [ -n "$uuid" ]; then
+    if [ -n "$tr_port" ] && [ -n "$uuid" ] && argo_proto_enabled trojan; then
         cat >> "$_conf_new" << EOF
     location /${uuid}-tr {
         proxy_pass http://127.0.0.1:${tr_port};
@@ -6568,7 +6590,7 @@ MemoryMax=$(( _mem_kb * 40 / 100 / 1024 ))M"
     if [ "$mode" = "json" ]; then
         debug_log "【调试】使用 json 模式安装 argo 服务(systemd)"
 
-        cat > /etc/systemd/system/argo.service << EOF
+        ( umask 077; cat > /etc/systemd/system/argo.service << EOF
 [Unit]
 Description=argo service
 After=network.target
@@ -6590,10 +6612,11 @@ RestartSec=5s
 [Install]
 WantedBy=multi-user.target
 EOF
+        )
     else
         debug_log "【调试】使用 token 模式安装 argo 服务(systemd)"
 
-        cat > /etc/systemd/system/argo.service << EOF
+        ( umask 077; cat > /etc/systemd/system/argo.service << EOF
 [Unit]
 Description=argo service
 After=network.target
@@ -6614,6 +6637,7 @@ RestartSec=5s
 [Install]
 WantedBy=multi-user.target
 EOF
+        )
     fi
 
     # token 模式的服务文件内含 cloudflared token（旧版默认 644 世界可读，任何本地用户可窃取）
@@ -6678,7 +6702,7 @@ error_log="'"$LOGS_DIR"'/argo.log"'
     else
         _argo_sup_conf='command_background=yes'
     fi
-    cat > /etc/init.d/argo << EOF
+    ( umask 077; cat > /etc/init.d/argo << EOF
 #!/sbin/openrc-run
 description="argo service"
 command="${command_path}"
@@ -6691,6 +6715,7 @@ _mem_kb=\$(awk '/^MemTotal:/{print \$2}' /proc/meminfo 2>/dev/null)
 [ -z "\$GOMAXPROCS" ] && [ -n "\$_mem_kb" ] && [ "\$_mem_kb" -lt 1048576 ] && export GOMAXPROCS=1
 depend() { need net; }
 EOF
+    )
 
     # token 模式的服务文件内含 cloudflared token，收紧权限再赋可执行（700）
     chmod 600 /etc/init.d/argo 2>/dev/null || true
@@ -8333,7 +8358,15 @@ show_sub_url() {
         case "${ipzz:-${ippz:-}}" in
             4) _si="$_si4" ;;
             6) _si="$_si6" ;;
-            *) _si="${_si4:-$_si6}" ;;
+            *)
+                if is_valid_ip_strict "$_si4"; then
+                    _si="$_si4"
+                elif is_valid_ip_strict "$_si6"; then
+                    _si="$_si6"
+                else
+                    _si=""
+                fi
+                ;;
         esac
         if [ -n "$_si" ] && is_valid_ip_strict "$_si"; then
             _si="$(update_server_ip "$_si" "$out_ip")"
@@ -9314,11 +9347,12 @@ cleandel() {
     else
         # 只删本脚本自己写的任务；原来的 /.*singbox.*/d 会把用户任何含 singbox 的
         # 无关定时任务一起删掉
-        sed -i '/singbox-log-rotate/d' "$ct_tmp"
-        sed -i '/singbox-watchdog/d' "$ct_tmp"
-        # 只清旧安装目录 /root/agsb/ 里的脚本任务，避免误删用户其它含 agsb 字样的定时任务
-        sed -i "\|$OLD_SINGBOX_FOLDER/|d" "$ct_tmp"
-        if ! crontab "$ct_tmp" > /dev/null 2>&1; then
+        if ! sed -i '/singbox-log-rotate/d' "$ct_tmp" 2> /dev/null \
+            || ! sed -i '/singbox-watchdog/d' "$ct_tmp" 2> /dev/null \
+            || ! sed -i "\|$OLD_SINGBOX_FOLDER/|d" "$ct_tmp" 2> /dev/null; then
+            yellow "  ⚠ 清理定时任务失败，原定时任务未改动"
+            _fail=1
+        elif ! crontab "$ct_tmp" > /dev/null 2>&1; then
             yellow "  ⚠ 写入清理后的 crontab 失败，原定时任务未改动"
             _fail=1
         fi
@@ -9540,10 +9574,24 @@ rebuild_argo_service() {
     fi
 }
 
+# 停掉正在运行的 Argo 隧道进程/服务（保留凭据文件，便于之后重新启用）
+_sb_stop_argo_runtime() {
+    if [ -f /etc/systemd/system/argo.service ] && command -v systemctl > /dev/null 2>&1; then
+        systemctl stop argo > /dev/null 2>&1 || true
+    fi
+    if [ -f /etc/init.d/argo ] && command -v rc-service > /dev/null 2>&1; then
+        rc-service argo stop > /dev/null 2>&1 || true
+    fi
+    _sb_kill_bin cloudflared "$SINGBOX_FOLDER_PATH/cloudflared"
+    rm -f "$LOGS_DIR/argo.pid" 2> /dev/null || true
+}
+
 argorestart() {
-    # 未启用任何 Argo 协议时不再重启 cloudflared：否则关闭 Argo 协议后，
-    # `sb res` / 菜单“重启服务”仍会把残留的 argo.service 重新拉起来
+    # 未启用任何 Argo 协议时不能重启 cloudflared：否则关闭 Argo 协议后，
+    # `sb res` / 菜单“重启服务”仍会把残留的 argo.service 重新拉起来。
+    # 顺手把仍在跑的旧隧道停掉，避免后台遗留无用的 cloudflared。
     if ! need_argo; then
+        _sb_stop_argo_runtime
         return 0
     fi
     # ===============================
@@ -9861,13 +9909,19 @@ _sb_eff_val_for() {
         argo_vmess_cf_host | argo_vmess_cf_pt | argo_vless_cf_host | argo_vless_cf_pt | argo_trojan_cf_host | argo_trojan_cf_pt)
             ws_cdn_val "$1" 2> /dev/null ;;
         agn)
+            local _ag_dom=""
             if [ -n "${ARGO_DOMAIN:-}" ]; then
-                printf '%s' "$ARGO_DOMAIN"
+                _ag_dom="$ARGO_DOMAIN"
             elif [ -n "${agn:-}" ]; then
-                printf '%s' "$agn"
+                _ag_dom="$agn"
             elif [ -s "$SINGBOX_FOLDER_PATH/argo_domain" ]; then
-                tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/argo_domain" 2> /dev/null
+                _ag_dom="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/argo_domain" 2> /dev/null)"
             fi
+            # 临时隧道的 trycloudflare 域名每次启动都会变，不能当成固定隧道参数记进安装命令
+            case "$_ag_dom" in
+                *.trycloudflare.com | api.trycloudflare.com | "") : ;;
+                *) printf '%s' "$_ag_dom" ;;
+            esac
             ;;
         agk)
             if [ -n "${ARGO_AUTH:-}" ]; then
@@ -9947,7 +10001,7 @@ record_install_cmd() {
     local _is_refresh=0
     [ -n "$_mode" ] || { _is_refresh=1; _mode="${_SB_ST_MODE:-ins}"; }
     _rawargs="${_SB_RAW_ARGS:-}"
-    [ -n "$_rawargs" ] || _rawargs="${_SB_ST_RAWARGS:-}"
+    if [ -z "$_rawargs" ] && [ "$_is_refresh" = "1" ]; then _rawargs="${_SB_ST_RAWARGS:-}"; fi
 
     # 环境变量参数：本次真的传了就用本次的；只有「菜单改参刷新」才沿用上次记录
     # （显式 sb ins/rep 未带环境变量时，本次实际用的是默认值，不能把旧记录里的值当成本次参数）
@@ -11443,7 +11497,7 @@ menu_collect_install() {
         [ -n "$tup" ] && { rand_port tupt; export tupt; green "  ↳ TUIC 端口: ${tupt} (随机)"; }
         [ -n "$anyp" ] && { rand_port anypt; export anypt; green "  ↳ AnyTLS 端口: ${anypt} (随机)"; }
         [ -n "$socksp" ] && { rand_port socks5pt; export socks5pt; green "  ↳ Socks5 端口: ${socks5pt} (随机)"; }
-        [ -n "$vmag" ] && { argo_pt="${argo_pt:-8001}"; export argo_pt; _SB_ENV_ARGO_PT=1; green "  ↳ Argo 端口: ${argo_pt} (默认)"; }
+        [ -n "$vmag" ] && { rand_port argo_pt; export argo_pt; _SB_ENV_ARGO_PT=1; green "  ↳ Argo 端口: ${argo_pt} (随机)"; }
     fi
 
     menu_reload_proto_flags
@@ -13352,6 +13406,26 @@ edit_argo_menu() {
 # 再重建节点并重启 sing-box（只刷新节点会漏掉 nginx 未启动/旧端口未放行/不再需要时未停服）
 _refresh_argo_proto_change() {
     local _ngx_ok=1 _fw_ok=1 _sub_ok=1
+    # 打开/关闭协议后要让隧道进程状态同步：全部关闭时停掉旧隧道并取消开机自启，
+    # 重新启用而隧道未运行时再恢复/拉起（否则旧隧道继续暴露，或重新启用后隧道不回来）
+    if ! need_argo; then
+        _sb_stop_argo_runtime
+        if [ -f /etc/systemd/system/argo.service ] && command -v systemctl > /dev/null 2>&1; then
+            systemctl disable argo > /dev/null 2>&1 || true
+        fi
+        if [ -f /etc/init.d/argo ] && command -v rc-update > /dev/null 2>&1; then
+            rc-update del argo default > /dev/null 2>&1 || true
+        fi
+    elif { [ -s "$SINGBOX_FOLDER_PATH/tunnel.yml" ] || [ -s "$SINGBOX_FOLDER_PATH/sbargotoken" ] || [ -s "$SINGBOX_FOLDER_PATH/argoport" ]; } \
+        && ! _fixed_argo_running && [ -z "$(_argo_pid)" ]; then
+        if [ -f /etc/systemd/system/argo.service ] && command -v systemctl > /dev/null 2>&1; then
+            systemctl enable argo > /dev/null 2>&1 || true
+        fi
+        if [ -f /etc/init.d/argo ] && command -v rc-update > /dev/null 2>&1; then
+            rc-update add argo default > /dev/null 2>&1 || true
+        fi
+        argorestart || true
+    fi
     ensure_nginx_if_needed > /dev/null 2>&1 || _ngx_ok=0
     refresh_firewall_rules || _fw_ok=0
     refresh_sb_and_sub || _sub_ok=0
@@ -14472,6 +14546,20 @@ edit_identity_menu() {
                     yellow "   请先执行 sb ins 修复 uuid 文件后再修改"
                     menu_pause; continue
                 fi
+                # uuid 文件与 sb.json 可能不一致（手动改坏/安装中途失败）：若配置里
+                # 完全找不到旧 UUID，继续改只会改掉 uuid 文件而留下旧凭据，导致全部节点认证失败
+                if [ -s "$SINGBOX_FOLDER_PATH/sb.json" ] \
+                    && ! jq -e --arg old "$_old" '
+                        ([.inbounds[]? | select((.tag // "") != "socks5-sb")] | length) == 0
+                        or any(.inbounds[]? | select((.tag // "") != "socks5-sb");
+                               (((.users // []) | map(. as $u | ($u | to_entries[]?.value)) | index($old)) != null)
+                               or (((.transport.path? // "") | type) == "string"
+                                   and ((.transport.path // "") | startswith("/" + $old + "-"))))
+                    ' "$SINGBOX_FOLDER_PATH/sb.json" > /dev/null 2>&1; then
+                    red "❌ uuid 文件与 sb.json 不一致（找不到旧 UUID ${_old} 的凭据/路径），已取消修改"
+                    yellow "   请先检查或执行 sb ins 修复后再修改 UUID"
+                    menu_pause; continue
+                fi
                 echo ""
                 red    "  即将把 UUID 从 ${_old:-未设置} 改为 ${_val}"
                 yellow "  影响：所有协议的用户凭据、ws 路径、nginx 反代 location、订阅地址都会变化"
@@ -14818,6 +14906,10 @@ refresh_alt_family_ips() {
     _res="$(check_ip_connectivity "${v46url:-https://icanhazip.com}" 2> /dev/null)"
     _v4="$(strip_ip_brackets_all "$(printf '%s' "${_res%%|*}" | tr -d '\r\n')")"
     _v6="$(strip_ip_brackets_all "$(printf '%s' "${_res##*|}" | tr -d '\r\n')")"
+    # 两个地址族都没拿到合法地址（探测失败/网络异常）：保留旧文件并返回失败，别把可用备用地址删掉
+    if ! is_valid_ip_strict "$_v4" && ! is_valid_ip_strict "$_v6"; then
+        return 1
+    fi
     if _is_valid_ipv4_strict "$_v4" && _ipv4_is_public "$_v4"; then
         sb_write_atomic "$SINGBOX_FOLDER_PATH/ip_v4" "$_v4" || _fail=1
     else
@@ -15246,7 +15338,8 @@ gen_diag_bundle() {
         if command -v journalctl > /dev/null 2>&1; then
             for _u in sb argo "$SB_NGINX_SVC"; do
                 echo "--- journalctl -u $_u -n 60 ---"
-                { journalctl -u "$_u" --no-pager -n 60 2>/dev/null || echo "（无记录）"; } | _diag_redact
+                { journalctl -u "$_u" --no-pager -n 60 2>/dev/null || echo "（无记录）"; } \
+                    | sed 's/--token[= ][^ ]*/--token ***/g' | _diag_redact
                 echo ""
             done
         fi
@@ -15440,7 +15533,7 @@ rt_manage() {
         green "========= [5] 分流管理 (rt) ========="
         echo ""
         green "当前已启用的分流规则集:"
-        _rules=$(jq -r '.route.rules[]? | select(.rule_set != null) | .rule_set[]?' "$sbj" 2>/dev/null | sort -u)
+        _rules=$(jq -r '.route.rules[]? | recurse(.rules[]?) | select(.rule_set != null) | .rule_set[]?' "$sbj" 2>/dev/null | sort -u)
         if [ -n "$_rules" ]; then
             echo "$_rules" | while read -r _tag; do
                 green "  - $_tag"
@@ -17105,7 +17198,7 @@ _submerge_clear_all() {
 
 # 交互式修改配置：二级菜单，逐项修改，改完回本级，0 返回上级菜单
 submerge_configure() {
-    local _ch _in _mask _src_disp
+    local _ch _in _mask _src_disp _norm
     while true; do
         submerge_load
         if [ -n "$SUBMERGE_TOKEN" ]; then
@@ -17140,6 +17233,7 @@ submerge_configure() {
         case "$_ch" in
             1)
                 reading "  新的上报地址（回车保持；输入 - 清空全部配置）[${SUBMERGE_BASE:-未配置}]: " _in
+                _in="$(printf '%s' "$_in" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
                 if [ "$_in" = "-" ]; then
                     if _submerge_clear_all; then
                         green "✅ 已清除上报配置与上报状态"
@@ -17155,7 +17249,13 @@ submerge_configure() {
                     continue
                 fi
                 if [ -n "$_in" ]; then
-                    SUBMERGE_BASE="$(submerge_norm_base "$_in")"
+                    _norm="$(submerge_norm_base "$_in")"
+                    if [ -z "$_norm" ]; then
+                        purple "  未修改"
+                        menu_pause
+                        continue
+                    fi
+                    SUBMERGE_BASE="$_norm"
                     if ! submerge_conf_set SUBMERGE_BASE "$SUBMERGE_BASE"; then
                         red "❌ 写入上报地址失败：$SUBMERGE_CONF"
                         menu_pause; continue
@@ -17169,6 +17269,7 @@ submerge_configure() {
                 ;;
             2)
                 reading_secret "  新的上报凭证（回车保持；只认 sub-merge 的 REPORT_TOKEN，不是主订阅 token）: " _in
+                _in="$(printf '%s' "$_in" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
                 if submerge_cancel_word "$_in"; then
                     purple "  已取消，未修改"
                     menu_pause
@@ -17209,6 +17310,7 @@ submerge_configure() {
                 ;;
             4)
                 reading "  新的来源（回车保持；输入 - 清空为默认，同一台机器分多份数据时才填，如 hk2）[${_src_disp}]: " _in
+                _in="$(printf '%s' "$_in" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
                 if submerge_cancel_word "$_in"; then
                     purple "  已取消，未修改"
                     menu_pause
