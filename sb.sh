@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================== 作者和版本信息 ==================
-VERSION="3.2.112(2026-12-22)"
+VERSION="3.2.113(2026-12-22)"
 AUTHOR="littleDoraemon"
 # ================== 作者和版本信息 结束 ==============
 
@@ -184,7 +184,7 @@ export direct_host=${direct_host:-''}
 # ⚠️ 合法校验只作用于“安装/覆盖安装(ins/rep)”时外界传入的 argo；
 #    已落盘的配置（vlvm 文件）依然认可，维护命令与菜单不受影响
 _normalize_argo() {
-    printf '%s' "${1:-}" | tr -d ' \t' | tr '[:upper:]' '[:lower:]'
+    printf '%s' "${1:-}" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]'
 }
 export argo="$(_normalize_argo "${argo:-}")"
 export ARGO_DOMAIN=${agn:-''}
@@ -207,7 +207,7 @@ export name=${name:-''}
 # 开关：ws_cdn=vmess,vless,trojan（逗号分隔，启用哪些 ws 协议输出 CDN 回源节点）
 # ⚠️ 域名可以每个协议不同：优先取各自专属变量，未设则回退共享 ws_cdn_*，再回退 cdn_host/cdn_pt
 _normalize_ws_cdn() {
-    printf '%s' "${1:-}" | tr -d ' \t' | tr '[:upper:]' '[:lower:]'
+    printf '%s' "${1:-}" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]'
 }
 # 记录是否显式传入 ws_cdn（含显式传空）：显式空值必须能关闭旧落盘配置，不能被回读覆盖
 _SB_HAS_WS_CDN="${ws_cdn+x}"
@@ -3654,7 +3654,7 @@ derive_reality_public_key() {
         debug_log "🔐 【调试】 derive_reality_public_key: 使用【本地推导】(openssl)"
 
         local tmp_dir="$SINGBOX_FOLDER_PATH/.tmp_reality"
-        mkdir -p "$tmp_dir" 2> /dev/null
+        ( umask 077; mkdir -p "$tmp_dir" ) 2> /dev/null
         chmod 700 "$tmp_dir" 2> /dev/null || true
 
         # base64url -> base64 (字符集替换)
@@ -3981,6 +3981,13 @@ sbj_save() {
     return 0
 }
 
+# 以 600 权限把 jq 结果写入临时文件：sb.json 含全部协议口令，不能按默认 umask
+# 创建后等到 sbj_save 才 chmod；调用方随后用 sbj_save 原子替换正式文件。
+sbj_jq_write() {
+    local _out="$1"; shift
+    ( umask 077; jq "$@" > "$_out" )
+}
+
 # ================== ws+ws+tls+cdn（CDN 回源）生效值解析 ==================
 # 优先级：协议专属({proto}_cdn_*) > 共享(ws_cdn_*) > 现有(cdn_host/cdn_pt)
 # 配置来源：环境变量优先，其次落盘文件；空则回退
@@ -4108,7 +4115,7 @@ ws_cdn_eff_pt() {
 # 判断某协议是否启用 ws+ws+tls+cdn（开关清单 ws_cdn 是否为逗号分隔包含之）
 ws_cdn_proto_enabled() {
     local p="$1" list
-    list="$(ws_cdn_val "ws_cdn")"
+    list="$(_normalize_ws_cdn "$(ws_cdn_val "ws_cdn")")"
     [ -n "$list" ] || return 1
     case ",$list," in
         *",$p,"*) return 0 ;;
@@ -4171,6 +4178,14 @@ installsb() {
         [[ ",$ws_cdn," == *",vless,"* ]]  && ws_vlp=yes
         [[ ",$ws_cdn," == *",trojan,"* ]] && ws_trp=yes
     fi
+    # 本次安装未启用的 WS-CDN 协议：清掉残留端口文件，避免 nginx/端口冲突检查继续误用旧端口
+    for _wsp in vmess vless trojan; do
+        case ",$ws_cdn," in
+            *",$_wsp,"*) ;;
+            *) rm -f "$SINGBOX_FOLDER_PATH/port_${_wsp}_ws_cdn" 2> /dev/null || true ;;
+        esac
+    done
+    unset _wsp
 
     # 版本检测：已安装且版本匹配则提示跳过
     if [ -x "$SINGBOX_FOLDER_PATH/sing-box" ]; then
@@ -4254,7 +4269,7 @@ installsb() {
     #    再写 N 行，小内存机器上既费 CPU 又费 768MB 的盘。排查连接问题时临时切回 info：
     #    jq '.log.level="info"' /root/doraemon/sb.json > /tmp/sb.json && mv /tmp/sb.json /root/doraemon/sb.json && sb res
     # 生成初始 staging 配置；正式 sb.json 此时不动
-    if ! jq -n --arg logfile "$LOGS_DIR/singbox.log" '{log: {disabled: false, level: "warn", timestamp: true, output: $logfile}, inbounds: []}' > "$tmpj" \
+    if ! sbj_jq_write "$tmpj" -n --arg logfile "$LOGS_DIR/singbox.log" '{log: {disabled: false, level: "warn", timestamp: true, output: $logfile}, inbounds: []}' \
         || ! mv -f "$tmpj" "$sbj" 2> /dev/null; then
         rm -f "$tmpj" "$sbj" 2> /dev/null
         red "❌ 生成 sb.json 失败，已保留原配置"
@@ -4275,7 +4290,7 @@ installsb() {
         yellow "Tuic端口：$port_tu"
         debug_log " [调试] Tuic端口已写入文件：$SINGBOX_FOLDER_PATH/port_tu"
 
-        jq --arg port "$port_tu" --arg uuid "$uuid" \
+        sbj_jq_write "$tmpj" --arg port "$port_tu" --arg uuid "$uuid" \
             --arg cert "$SINGBOX_FOLDER_PATH/cert.pem" --arg key "$SINGBOX_FOLDER_PATH/private.key" '
             .inbounds += [{
                 type: "tuic", tag: "tuic-sb", listen: "::",
@@ -4283,7 +4298,7 @@ installsb() {
                 users: [{uuid: $uuid, password: $uuid}],
                 congestion_control: "bbr",
                 tls: {enabled: true, alpn: ["h3"], certificate_path: $cert, key_path: $key}
-            }]' "$sbj" > "$tmpj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; }
+            }]' "$sbj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; }
     fi
 
     # 添加hy2协议
@@ -4298,14 +4313,14 @@ installsb() {
         yellow "Hysteria2端口：$port_hy2"
         debug_log " [调试] Hysteria2端口已写入文件：$SINGBOX_FOLDER_PATH/port_hy2"
 
-        jq --arg port "$port_hy2" --arg uuid "$uuid" \
+        sbj_jq_write "$tmpj" --arg port "$port_hy2" --arg uuid "$uuid" \
             --arg cert "$SINGBOX_FOLDER_PATH/cert.pem" --arg key "$SINGBOX_FOLDER_PATH/private.key" '
             .inbounds += [{
                 type: "hysteria2", tag: "hy2-sb", listen: "::",
                 listen_port: ($port | tonumber),
                 users: [{password: $uuid}],
                 tls: {enabled: true, alpn: ["h3"], certificate_path: $cert, key_path: $key}
-            }]' "$sbj" > "$tmpj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; }
+            }]' "$sbj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; }
     fi
 
     # 添加trojan协议
@@ -4320,13 +4335,13 @@ installsb() {
         yellow "Trojan-ws端口 (Argo本地使用, 自动随机)：$port_tr"
         debug_log " [调试] Trojan端口已写入文件：$SINGBOX_FOLDER_PATH/port_tr"
 
-        jq --arg port "$port_tr" --arg uuid "$uuid" '
+        sbj_jq_write "$tmpj" --arg port "$port_tr" --arg uuid "$uuid" '
             .inbounds += [{
                 type: "trojan", tag: "trojan-ws-sb", listen: "::",
                 listen_port: ($port | tonumber),
                 users: [{password: $uuid}],
                 transport: {type: "ws", path: "/\($uuid)-tr"}
-            }]' "$sbj" > "$tmpj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; }
+            }]' "$sbj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; }
     fi
 
     # 添加vmess协议
@@ -4341,13 +4356,13 @@ installsb() {
         yellow "Vmess-ws端口 (Argo本地使用, 自动随机)：$port_vm_ws"
         debug_log " [调试] Vmess-ws端口已写入文件：$SINGBOX_FOLDER_PATH/port_vm_ws"
 
-        jq --arg port "$port_vm_ws" --arg uuid "$uuid" '
+        sbj_jq_write "$tmpj" --arg port "$port_vm_ws" --arg uuid "$uuid" '
             .inbounds += [{
                 type: "vmess", tag: "vmess-sb", listen: "::",
                 listen_port: ($port | tonumber),
                 users: [{uuid: $uuid, alterId: 0}],
                 transport: {type: "ws", path: "/\($uuid)-vm"}
-            }]' "$sbj" > "$tmpj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; }
+            }]' "$sbj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; }
     fi
 
     # 添加vless-ws协议（Argo 本地使用）
@@ -4382,13 +4397,13 @@ installsb() {
         yellow "Vless-ws端口 (Argo本地使用, 自动随机)：$port_vl_ws"
         debug_log " [调试] Vless-ws端口已写入文件：$SINGBOX_FOLDER_PATH/port_vl_ws"
 
-        jq --arg port "$port_vl_ws" --arg uuid "$uuid" '
+        sbj_jq_write "$tmpj" --arg port "$port_vl_ws" --arg uuid "$uuid" '
             .inbounds += [{
                 type: "vless", tag: "vless-ws-sb", listen: "::",
                 listen_port: ($port | tonumber),
                 users: [{uuid: $uuid}],
                 transport: {type: "ws", path: "/\($uuid)-vl"}
-            }]' "$sbj" > "$tmpj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; }
+            }]' "$sbj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; }
     fi
 
     # ---------- Vmess/Vless/Trojan WS-CDN 回源：独立 CDN inbound（经 CDN 反代到 nginx，不复用 Argo inbound） ----------
@@ -4410,20 +4425,20 @@ installsb() {
         fi
         case "$_cdp" in
             vmess)
-                jq --arg port "$_cdp_port" --arg uuid "$uuid" '
+                sbj_jq_write "$tmpj" --arg port "$_cdp_port" --arg uuid "$uuid" '
                     .inbounds += [{type:"vmess", tag:"vmess-ws-cdn-sb", listen:"::",
                       listen_port:($port|tonumber), users:[{uuid:$uuid, alterId:0}],
-                      transport:{type:"ws", path:"/\($uuid)-vm-cdn"}}]' "$sbj" > "$tmpj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; } ;;
+                      transport:{type:"ws", path:"/\($uuid)-vm-cdn"}}]' "$sbj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; } ;;
             vless)
-                jq --arg port "$_cdp_port" --arg uuid "$uuid" '
+                sbj_jq_write "$tmpj" --arg port "$_cdp_port" --arg uuid "$uuid" '
                     .inbounds += [{type:"vless", tag:"vless-ws-cdn-sb", listen:"::",
                       listen_port:($port|tonumber), users:[{uuid:$uuid}],
-                      transport:{type:"ws", path:"/\($uuid)-vl-cdn"}}]' "$sbj" > "$tmpj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; } ;;
+                      transport:{type:"ws", path:"/\($uuid)-vl-cdn"}}]' "$sbj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; } ;;
             trojan)
-                jq --arg port "$_cdp_port" --arg uuid "$uuid" '
+                sbj_jq_write "$tmpj" --arg port "$_cdp_port" --arg uuid "$uuid" '
                     .inbounds += [{type:"trojan", tag:"trojan-ws-cdn-sb", listen:"::",
                       listen_port:($port|tonumber), users:[{password:$uuid}],
-                      transport:{type:"ws", path:"/\($uuid)-tr-cdn"}}]' "$sbj" > "$tmpj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; } ;;
+                      transport:{type:"ws", path:"/\($uuid)-tr-cdn"}}]' "$sbj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; } ;;
         esac
         yellow "${_cdp}-WS-CDN回源端口(本地, 自动随机)：$_cdp_port"
     done
@@ -4466,7 +4481,7 @@ installsb() {
             return 1
         fi
 
-        jq --arg port "$port_vlr" --arg uuid "$uuid" \
+        sbj_jq_write "$tmpj" --arg port "$port_vlr" --arg uuid "$uuid" \
             --arg sni "$vl_sni" --arg sni_pt "$vl_sni_pt" \
             --arg priv_key "$private_key" --arg sid "$short_id" '
             .inbounds += [{
@@ -4483,7 +4498,7 @@ installsb() {
                         short_id: [$sid]
                     }
                 }
-            }]' "$sbj" > "$tmpj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; }
+            }]' "$sbj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; }
     fi
 
     # 添加anytls协议
@@ -4517,7 +4532,7 @@ installsb() {
             }
         fi
 
-        jq --arg port "$port_any" --arg uuid "$uuid" \
+        sbj_jq_write "$tmpj" --arg port "$port_any" --arg uuid "$uuid" \
             --arg sni "$any_sni" \
             --arg cert "$SINGBOX_FOLDER_PATH/cert.pem" --arg key "$SINGBOX_FOLDER_PATH/private.key" '
             .inbounds += [{
@@ -4525,7 +4540,7 @@ installsb() {
                 listen_port: ($port | tonumber),
                 users: [{password: $uuid}],
                 tls: {enabled: true, server_name: $sni, certificate_path: $cert, key_path: $key}
-            }]' "$sbj" > "$tmpj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; }
+            }]' "$sbj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; }
     fi
 
     # 添加 socks5 协议
@@ -4560,13 +4575,13 @@ installsb() {
             yellow "Socks5白名单：未开启（所有IP均可访问）"
         fi
 
-        jq --arg port "$port_socks5" \
+        sbj_jq_write "$tmpj" --arg port "$port_socks5" \
             --arg user "$socks5_username" --arg pass "$socks5_password" '
             .inbounds += [{
                 type: "socks", tag: "socks5-sb",  listen: "::",
                 listen_port: ($port | tonumber),
                 users: [{username: $user, password: $pass}]
-            }]' "$sbj" > "$tmpj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; }
+            }]' "$sbj" && mv -f "$tmpj" "$sbj" 2> /dev/null || { red "❌ 写入 sb.json 失败（协议配置未完整写入）"; rm -f "$tmpj" "$sbj" 2> /dev/null; return 1; }
     fi
 
     rm -f "$tmpj" 2> /dev/null || true
@@ -5006,8 +5021,12 @@ install_log_rotate() {
         rm -f "$ct_tmp"
         return 1
     fi
-    sed -i '/singbox-log-rotate/d' "$ct_tmp" 2> /dev/null
-    echo "17 * * * * $LOG_ROTATE_SCRIPT >/dev/null 2>&1" >> "$ct_tmp"
+    if ! sed -i '/singbox-log-rotate/d' "$ct_tmp" 2> /dev/null \
+        || ! echo "17 * * * * $LOG_ROTATE_SCRIPT >/dev/null 2>&1" >> "$ct_tmp" 2> /dev/null; then
+        yellow "⚠ 更新 crontab 临时文件失败，未改动 crontab；日志轮转未更新"
+        rm -f "$ct_tmp"
+        return 1
+    fi
     if crontab "$ct_tmp" > /dev/null 2>&1; then
         debug_print green "✅ 已开启日志轮转（每小时检查：argo.log > $((LOG_ROTATE_ARGO_KB / 1024))MB、其它日志 > $((LOG_ROTATE_SIZE_KB / 1024))MB 时轮转）"
         if ! cron_running; then
@@ -5466,8 +5485,12 @@ install_service_watchdog() {
         rm -f "$ct_tmp"
         return 1
     fi
-    sed -i '/singbox-watchdog/d' "$ct_tmp" 2> /dev/null
-    echo "*/2 * * * * $WATCHDOG_SCRIPT >/dev/null 2>&1" >> "$ct_tmp"
+    if ! sed -i '/singbox-watchdog/d' "$ct_tmp" 2> /dev/null \
+        || ! echo "*/2 * * * * $WATCHDOG_SCRIPT >/dev/null 2>&1" >> "$ct_tmp" 2> /dev/null; then
+        yellow "⚠ 更新 crontab 临时文件失败，未改动 crontab；看门狗未更新"
+        rm -f "$ct_tmp"
+        return 1
+    fi
     if crontab "$ct_tmp" > /dev/null 2>&1; then
         debug_print green "✅ 已开启服务看门狗（每 2 分钟检查 sb / argo / 沙箱 nginx）"
         if ! cron_running; then
@@ -5558,7 +5581,7 @@ sbbout() {
         #    rule_action#timeout），纯直连节点没有域名规则时，每条连接都要白等 300ms，
         #    日志里表现为 inbound→outbound 固定 350~430ms。resolve 保留，用于按 sbyx
         #    决定 IPv4/IPv6 解析策略。
-        if ! ( umask 077; jq --arg sbyx "$sbyx" --argjson warp "$warp_enabled" --argjson need_youtube "$need_youtube" --argjson warp_custom "$warp_custom" '
+        if ! ( umask 077; sbj_jq_write "$tmpj" --arg sbyx "$sbyx" --argjson warp "$warp_enabled" --argjson need_youtube "$need_youtube" --argjson warp_custom "$warp_custom" '
             .outbounds = ([{type: "direct", tag: "direct"}, {type: "block", tag: "block"}]
                           + [(.outbounds // [])[] | select(.tag != "direct" and .tag != "block")])
             | .route.final = (if ((.route.final // "") | length) > 0 then .route.final else "direct" end)
@@ -5577,7 +5600,7 @@ sbbout() {
                    end)
                 + [{action: "resolve", strategy: $sbyx}]
               )
-        ' "$sbj" > "$tmpj" ) || ! sbj_save "$tmpj"; then
+        ' "$sbj" ) || ! sbj_save "$tmpj"; then
             red "❌ sb.json 更新失败，已保留原配置并中止启动"
             rm -f "$tmpj" 2> /dev/null || true
             return 1
@@ -5960,7 +5983,7 @@ EOF
     fi
 
     # ---------- WS-CDN 回源：独立反代路径（与 Argo 的 /{uuid}-vm/-vl/-tr 区分） ----------
-    if [ -n "$cdn_vm_port" ] && [ -n "$uuid" ]; then
+    if [ -n "$cdn_vm_port" ] && [ -n "$uuid" ] && ws_cdn_proto_enabled vmess; then
         cat >> "$_conf_new" << EOF
     location /${uuid}-vm-cdn {
         proxy_pass http://127.0.0.1:${cdn_vm_port};
@@ -5973,7 +5996,7 @@ ${_ws_extra}
 
 EOF
     fi
-    if [ -n "$cdn_vl_port" ] && [ -n "$uuid" ]; then
+    if [ -n "$cdn_vl_port" ] && [ -n "$uuid" ] && ws_cdn_proto_enabled vless; then
         cat >> "$_conf_new" << EOF
     location /${uuid}-vl-cdn {
         proxy_pass http://127.0.0.1:${cdn_vl_port};
@@ -5986,7 +6009,7 @@ ${_ws_extra}
 
 EOF
     fi
-    if [ -n "$cdn_tr_port" ] && [ -n "$uuid" ]; then
+    if [ -n "$cdn_tr_port" ] && [ -n "$uuid" ] && ws_cdn_proto_enabled trojan; then
         cat >> "$_conf_new" << EOF
     location /${uuid}-tr-cdn {
         proxy_pass http://127.0.0.1:${cdn_tr_port};
@@ -8079,9 +8102,10 @@ write2SingboxFolders() {
     # Argo 共享参数落盘：新名 argo_cf_*；无 env 值则保留旧文件 / 从旧 cdn_* 迁移 / 默认
     _w2f_keep "$SINGBOX_FOLDER_PATH/argo_cf_host" "${argo_cf_host:-}" "$SINGBOX_FOLDER_PATH/cdn_host" "saas.sin.fan"
     _w2f_keep "$SINGBOX_FOLDER_PATH/argo_cf_pt"   "${argo_cf_pt:-}"   "$SINGBOX_FOLDER_PATH/cdn_pt"   "443"
-    # cdn_host/cdn_pt 为内部归一化别名（兼容旧存档），env 空则保留旧文件或写默认
-    _w2f_keep "$SINGBOX_FOLDER_PATH/cdn_host" "${cdn_host:-}" "" "saas.sin.fan"
-    _w2f_keep "$SINGBOX_FOLDER_PATH/cdn_pt"   "${cdn_pt:-}"   "" "443"
+    # cdn_host/cdn_pt 为兼容旧存档的别名：显式传了 argo_cf_* 才同步写入；
+    # env 为空时必须保留旧文件/默认，不能用启动时填的默认值盖掉旧的自定义值
+    _w2f_keep "$SINGBOX_FOLDER_PATH/cdn_host" "${argo_cf_host:-}" "" "saas.sin.fan"
+    _w2f_keep "$SINGBOX_FOLDER_PATH/cdn_pt"   "${argo_cf_pt:-}"   "" "443"
 
     # ✅ Argo 每协议专属 CF 优选域名/端口落盘（argo_{p}_cf_host / argo_{p}_cf_pt；空值保留旧文件，回退共享 argo_cf_*）
     local _ap _ak _av
@@ -9359,21 +9383,12 @@ cleandel() {
     fi
     rm -f "$ct_tmp"
 
-    # 删除快捷命令（兼容两个名称）
-    if [ -d "$HOME/bin/singbox" ]; then
-        rm -rf "$HOME/bin/singbox"
-    fi
-    if [ -d "$HOME/bin/agsb" ]; then
-        rm -rf "$HOME/bin/agsb"
-    fi
-
-    # 删除软链接（兼容两个名称）
-    rm -f "$HOME/.local/bin/singbox" 2> /dev/null
-    rm -f "$HOME/.local/bin/agsb" 2> /dev/null
-    rm -f "/usr/local/bin/singbox" 2> /dev/null
-    rm -f "/usr/local/bin/agsb" 2> /dev/null
-    rm -f "/usr/bin/singbox" 2> /dev/null
-    rm -f "/usr/bin/agsb" 2> /dev/null
+    # 删除本脚本创建的旧快捷入口（只在确认是自家软链接时删除，用户自己安装的同名命令不动）
+    for _legacy_link in "$HOME/.local/bin/agsb" "$HOME/bin/agsb" \
+        /usr/local/bin/agsb /usr/bin/agsb; do
+        _sb_remove_own_link "$_legacy_link" "$HOME/bin/agsb"
+    done
+    unset _legacy_link
 
     if has_systemd; then
         white "  ▸ 停止系统服务..."
@@ -9431,8 +9446,9 @@ cleandel() {
                 fi
             else
                 debug_print yellow "正在清理配置（保留 sing-box/cloudflared/沙箱 nginx 二进制）：$folder"
-                for item in "$folder"/*; do
-                    [ -e "$item" ] || continue
+                # 一并清理隐藏配置文件/临时文件（如 .geo* / .sb.tmp* / .warp_*），否则卸载后仍残留凭据或脏数据
+                for item in "$folder"/* "$folder"/.[!.]* "$folder"/..?*; do
+                    [ -e "$item" ] || [ -L "$item" ] || continue
                     case "$(basename "$item")" in
                         sing-box|cloudflared|logs|nginx) continue ;;
                         # 上报地址/凭证/排除偏好属于长期配置（token 只能去 sub-merge
@@ -9796,15 +9812,23 @@ _sb_cmd_state_load() {
 
 # 写状态文件：第 1 行执行方式、第 2 行原始参数、其后为「k=v」原始值
 _sb_cmd_state_save() {
-    local _f="$SINGBOX_FOLDER_PATH/install_cmd.state" _p=""
+    local _f="$SINGBOX_FOLDER_PATH/install_cmd.state" _tmp="$SINGBOX_FOLDER_PATH/install_cmd.state.tmp.$$" _p=""
     [ -n "${SINGBOX_FOLDER_PATH:-}" ] || return 0
     mkdir -p "$SINGBOX_FOLDER_PATH" 2> /dev/null || return 0
-    {
+    if ! ( umask 077; {
         printf '__MODE__ %s\n' "${1:-ins}"
         printf '__RAWARGS__ %s\n' "${2:-}"
         shift 2
         for _p in "$@"; do printf '%s\n' "$_p"; done
-    } > "$_f" 2> /dev/null || return 0
+    } > "$_tmp" 2> /dev/null ); then
+        rm -f "$_tmp" 2> /dev/null
+        return 0
+    fi
+    chmod 600 "$_tmp" 2> /dev/null || true
+    if ! mv -f "$_tmp" "$_f" 2> /dev/null; then
+        rm -f "$_tmp" 2> /dev/null
+        return 0
+    fi
     chmod 600 "$_f" 2> /dev/null || true
     return 0
 }
@@ -10100,7 +10124,7 @@ record_install_cmd() {
     _n="${_SB_EFF_N:-0}"
 
     local _otmp="${_out}.tmp.$$"
-    if ! {
+    if ! ( umask 077; {
         printf '%s\n' "# ============================================================"
         printf '%s\n' "# Sing-box 安装命令记录（脚本自动生成；安装时写入，菜单改参后自动刷新）"
         printf '%s\n' "# 记录时间 : $(date '+%Y-%m-%d %H:%M:%S')"
@@ -10116,7 +10140,7 @@ record_install_cmd() {
         [ -n "$_body" ] && printf '%s' "$_body"
         [ -n "$_SB_EFF_BODY" ] && printf '%s' "$_SB_EFF_BODY"
         printf 'bash <(curl -Ls %s) %s\n' "${SCRIPT_URL:-}" "$_mode"
-    } > "$_otmp" 2> /dev/null; then
+    } > "$_otmp" 2> /dev/null ); then
         rm -f "$_otmp" 2> /dev/null
         return 1
     fi
@@ -10155,8 +10179,8 @@ refresh_install_cmd() {
     _SB_CMD_OUT=""
     [ -s "$_t" ] || { rm -f "$_t"; return 0; }
     # 记录时间行不参与比较
-    if sed '/^# 记录时间/d' "$_t" > "$_t.a" 2> /dev/null \
-       && sed '/^# 记录时间/d' "$_f" > "$_t.b" 2> /dev/null \
+    if ( umask 077; sed '/^# 记录时间/d' "$_t" > "$_t.a" 2> /dev/null ) \
+       && ( umask 077; sed '/^# 记录时间/d' "$_f" > "$_t.b" 2> /dev/null ) \
        && cmp -s "$_t.a" "$_t.b" 2> /dev/null; then
         rm -f "$_t" "$_t.a" "$_t.b"
         return 0
@@ -10414,18 +10438,23 @@ check_port_conflicts_or_exit() {
         exit 1
     fi
 
-    # WS-CDN 关闭时，残留的 port_*_ws_cdn 文件不代表端口仍被占用，不参与冲突检查
-    local _ws_cdn_on=0
-    [ -n "$(ws_cdn_val ws_cdn)" ] && _ws_cdn_on=1
+    # WS-CDN 某协议未启用时，残留的 port_*_ws_cdn 文件不代表端口仍被占用，不参与冲突检查
+    local _ws_cdn_list=""
+    _ws_cdn_list="$(_normalize_ws_cdn "$(ws_cdn_val ws_cdn)")"
 
     declare -A used # port -> "name=value, name=value..."
     local has_conflict=0
 
-    local k v _pf _fv
+    local k v _pf _fv _wsp
     for k in $vars; do
         case "$k" in
             ws_cdn_vmess | ws_cdn_vless | ws_cdn_trojan)
-                [ "$_ws_cdn_on" = "1" ] || continue ;;
+                _wsp="${k#ws_cdn_}"
+                case ",$_ws_cdn_list," in
+                    *",$_wsp,"*) ;;
+                    *) continue ;;
+                esac
+                ;;
         esac
         if [[ "$k" == "nginx_pt" ]]; then
             v="$nginx_eff" # 用有效默认值参与检查，但不改 nginx_pt 本身
@@ -12077,6 +12106,11 @@ _sb_port_used_by_protocol() {
     _p=$((10#$_p))
     for _f in "$SINGBOX_FOLDER_PATH"/port_* "$SINGBOX_FOLDER_PATH/argoport"; do
         [ -s "$_f" ] || continue
+        case "$_f" in
+            */port_vmess_ws_cdn)  ws_cdn_proto_enabled vmess  || continue ;;
+            */port_vless_ws_cdn)  ws_cdn_proto_enabled vless  || continue ;;
+            */port_trojan_ws_cdn) ws_cdn_proto_enabled trojan || continue ;;
+        esac
         _v="$(tr -d '\r\n' < "$_f" 2> /dev/null)"
         _ports_equal "$_v" "$_p" && return 0
     done
@@ -12105,15 +12139,15 @@ ask_new_port() {
 
 # 更新 sb.json 中指定 tag 的 inbound 监听端口
 update_inbound_port() {
-    local _tag="$1" _port="$2" _tmp="$SINGBOX_FOLDER_PATH/.sb.tmp"
+    local _tag="$1" _port="$2" _tmp="$SINGBOX_FOLDER_PATH/.sb.tmp.$$"
     # 必须确认存在匹配 tag 的 inbound：jq 对空选择仍返回 0，会把“没改到”误报成成功
-    if ! jq --arg tag "$_tag" --argjson p "$_port" '
+    if ! sbj_jq_write "$_tmp" --arg tag "$_tag" --argjson p "$_port" '
         if any(.inbounds[]?; .tag == $tag) then
             (.inbounds[]? | select(.tag == $tag)) .listen_port = $p
         else
             error("inbound tag not found: " + $tag)
         end
-    ' "$SINGBOX_FOLDER_PATH/sb.json" > "$_tmp" 2> /dev/null \
+    ' "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null \
         || ! sbj_save "$_tmp"; then
         rm -f "$_tmp" 2> /dev/null
         return 1
@@ -12192,6 +12226,11 @@ edit_ports_menu() {
             port_vmess_ws_cdn port_vless_ws_cdn port_trojan_ws_cdn argoport; do
             [ "$_chk_file" = "$_file" ] && continue
             [ -s "$SINGBOX_FOLDER_PATH/$_chk_file" ] || continue
+            case "$_chk_file" in
+                port_vmess_ws_cdn)  ws_cdn_proto_enabled vmess  || continue ;;
+                port_vless_ws_cdn)  ws_cdn_proto_enabled vless  || continue ;;
+                port_trojan_ws_cdn) ws_cdn_proto_enabled trojan || continue ;;
+            esac
             _chk_val="$(tr -d '\r\n' < "$SINGBOX_FOLDER_PATH/$_chk_file" 2> /dev/null)"
             [ -n "$_chk_val" ] && _ports_equal "$_chk_val" "$_port" && { _conflict="$_chk_file"; break; }
         done
@@ -12272,7 +12311,7 @@ edit_ports_menu() {
         fi
 
         if ! update_inbound_port "$_tag" "$_port"; then
-            rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+            rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
             red "❌ 写入 sb.json 失败，${_desc} 端口未修改"
             menu_pause
             continue
@@ -12280,7 +12319,7 @@ edit_ports_menu() {
         if ! sb_write_atomic "$SINGBOX_FOLDER_PATH/$_file" "$_port"; then
             local _rb_fail=0
             update_inbound_port "$_tag" "$_old_port" > /dev/null 2>&1 || _rb_fail=1
-            rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+            rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
             if [ "$_rb_fail" = "0" ]; then
                 red "❌ 写入端口文件失败，已回滚 sb.json 中的端口"
             else
@@ -12301,7 +12340,7 @@ edit_ports_menu() {
             if ! regen_nginx_and_restart; then
                 local _rb_fail=0
                 update_inbound_port "$_tag" "$_old_port" > /dev/null 2>&1 || _rb_fail=1
-                rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+                rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
                 sb_write_atomic "$SINGBOX_FOLDER_PATH/$_file" "$_old_port" > /dev/null 2>&1 || _rb_fail=1
                 case "$_sel" in
                     4) export vlrt="$_old_port" ;;
@@ -12845,10 +12884,10 @@ edit_snis_menu() {
                     red "❌ 写入 vl_sni 文件失败，VLESS 伪装域名未修改"; menu_pause; continue
                 fi
                 if [ -s "$SINGBOX_FOLDER_PATH/sb.json" ]; then
-                    if ! jq --arg v "$_val" 'if any(.inbounds[]?; .tag == "vless-reality-vision-sb") then ((.inbounds[] | select(.tag == "vless-reality-vision-sb")) .tls.server_name = $v | (.inbounds[] | select(.tag == "vless-reality-vision-sb")) .tls.reality.handshake.server = $v) else error("inbound not found: vless-reality-vision-sb") end' \
-                        "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
-                        || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
-                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+                    if ! sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" --arg v "$_val" 'if any(.inbounds[]?; .tag == "vless-reality-vision-sb") then ((.inbounds[] | select(.tag == "vless-reality-vision-sb")) .tls.server_name = $v | (.inbounds[] | select(.tag == "vless-reality-vision-sb")) .tls.reality.handshake.server = $v) else error("inbound not found: vless-reality-vision-sb") end' \
+                        "$SINGBOX_FOLDER_PATH/sb.json" \
+                        || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$"; then
+                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
                         if [ "$_had_sni" = "1" ]; then sb_write_atomic "$SINGBOX_FOLDER_PATH/vl_sni" "$_old_sni" > /dev/null 2>&1 || true; else rm -f "$SINGBOX_FOLDER_PATH/vl_sni" 2> /dev/null || true; fi
                         red "❌ 写入 sb.json 失败，VLESS 伪装域名未修改"
                         menu_pause; continue
@@ -12876,10 +12915,10 @@ edit_snis_menu() {
                     red "❌ 写入 vl_sni_pt 文件失败，VLESS 伪装端口未修改"; menu_pause; continue
                 fi
                 if [ -s "$SINGBOX_FOLDER_PATH/sb.json" ]; then
-                    if ! jq --argjson p "$_val" 'if any(.inbounds[]?; .tag == "vless-reality-vision-sb") then (.inbounds[] | select(.tag == "vless-reality-vision-sb")) .tls.reality.handshake.server_port = $p else error("inbound not found: vless-reality-vision-sb") end' \
-                        "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
-                        || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
-                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+                    if ! sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" --argjson p "$_val" 'if any(.inbounds[]?; .tag == "vless-reality-vision-sb") then (.inbounds[] | select(.tag == "vless-reality-vision-sb")) .tls.reality.handshake.server_port = $p else error("inbound not found: vless-reality-vision-sb") end' \
+                        "$SINGBOX_FOLDER_PATH/sb.json" \
+                        || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$"; then
+                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
                         if [ "$_had_sni_pt" = "1" ]; then sb_write_atomic "$SINGBOX_FOLDER_PATH/vl_sni_pt" "$_old_sni_pt" > /dev/null 2>&1 || true; else rm -f "$SINGBOX_FOLDER_PATH/vl_sni_pt" 2> /dev/null || true; fi
                         red "❌ 写入 sb.json 失败，VLESS 伪装端口未修改"
                         menu_pause; continue
@@ -12923,10 +12962,10 @@ edit_snis_menu() {
                     red "❌ 写入 any_sni 文件失败，AnyTLS 伪装域名未修改"; menu_pause; continue
                 fi
                 if [ -s "$SINGBOX_FOLDER_PATH/sb.json" ]; then
-                    if ! jq --arg v "$_val" 'if any(.inbounds[]?; .tag == "anytls-sb") then (.inbounds[] | select(.tag == "anytls-sb")) .tls.server_name = $v else error("inbound not found: anytls-sb") end' \
-                        "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
-                        || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
-                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+                    if ! sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" --arg v "$_val" 'if any(.inbounds[]?; .tag == "anytls-sb") then (.inbounds[] | select(.tag == "anytls-sb")) .tls.server_name = $v else error("inbound not found: anytls-sb") end' \
+                        "$SINGBOX_FOLDER_PATH/sb.json" \
+                        || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$"; then
+                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
                         if [ "$_had_any" = "1" ]; then sb_write_atomic "$SINGBOX_FOLDER_PATH/any_sni" "$_old_any" > /dev/null 2>&1 || true; else rm -f "$SINGBOX_FOLDER_PATH/any_sni" 2> /dev/null || true; fi
                         red "❌ 写入 sb.json 失败，AnyTLS 伪装域名未修改"
                         menu_pause; continue
@@ -13704,7 +13743,7 @@ _set_ws_cdn_proto() {
     fi
 
     # 2) 增删 CDN inbound（幂等：已存在就不再追加，避免 sing-box 因重复 tag 起不来）
-    tmpj="$SINGBOX_FOLDER_PATH/.sb.tmp"
+    tmpj="$SINGBOX_FOLDER_PATH/.sb.tmp.$$"
     if [ "$act" = "on" ]; then
         if _ws_cdn_proto_enabled "$p"; then
             _on=1
@@ -13728,20 +13767,20 @@ _set_ws_cdn_proto() {
             fi
             case "$p" in
                 vmess)
-                    jq --arg port "$_port" --arg uuid "$_uuid" '
+                    sbj_jq_write "$tmpj" --arg port "$_port" --arg uuid "$_uuid" '
                         .inbounds += [{type:"vmess", tag:"vmess-ws-cdn-sb", listen:"::",
                           listen_port:($port|tonumber), users:[{uuid:$uuid, alterId:0}],
-                          transport:{type:"ws", path:"/\($uuid)-vm-cdn"}}]' "$SINGBOX_FOLDER_PATH/sb.json" > "$tmpj" ;;
+                          transport:{type:"ws", path:"/\($uuid)-vm-cdn"}}]' "$SINGBOX_FOLDER_PATH/sb.json" ;;
                 vless)
-                    jq --arg port "$_port" --arg uuid "$_uuid" '
+                    sbj_jq_write "$tmpj" --arg port "$_port" --arg uuid "$_uuid" '
                         .inbounds += [{type:"vless", tag:"vless-ws-cdn-sb", listen:"::",
                           listen_port:($port|tonumber), users:[{uuid:$uuid}],
-                          transport:{type:"ws", path:"/\($uuid)-vl-cdn"}}]' "$SINGBOX_FOLDER_PATH/sb.json" > "$tmpj" ;;
+                          transport:{type:"ws", path:"/\($uuid)-vl-cdn"}}]' "$SINGBOX_FOLDER_PATH/sb.json" ;;
                 trojan)
-                    jq --arg port "$_port" --arg uuid "$_uuid" '
+                    sbj_jq_write "$tmpj" --arg port "$_port" --arg uuid "$_uuid" '
                         .inbounds += [{type:"trojan", tag:"trojan-ws-cdn-sb", listen:"::",
                           listen_port:($port|tonumber), users:[{password:$uuid}],
-                          transport:{type:"ws", path:"/\($uuid)-tr-cdn"}}]' "$SINGBOX_FOLDER_PATH/sb.json" > "$tmpj" ;;
+                          transport:{type:"ws", path:"/\($uuid)-tr-cdn"}}]' "$SINGBOX_FOLDER_PATH/sb.json" ;;
             esac
             if ! sbj_save "$tmpj"; then
                 rm -f "$tmpj" 2> /dev/null
@@ -13765,7 +13804,7 @@ _set_ws_cdn_proto() {
         if ! ensure_nginx_if_needed > /dev/null 2>&1; then
             local _rb_fail=0
             if [ "$_inbound_added" = "1" ]; then
-                if jq --arg t "$tag" 'del(.inbounds[] | select(.tag==$t))' "$SINGBOX_FOLDER_PATH/sb.json" > "$tmpj" 2> /dev/null \
+                if sbj_jq_write "$tmpj" --arg t "$tag" 'del(.inbounds[] | select(.tag==$t))' "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null \
                     && sbj_save "$tmpj" > /dev/null 2>&1; then
                     _inbound_added=0
                 else
@@ -13793,7 +13832,7 @@ _set_ws_cdn_proto() {
                 # 回滚：删掉本次新增的 inbound / 端口文件，并把 nginx 配置恢复成旧列表
                 local _rb_fail=0
                 if [ "$_inbound_added" = "1" ]; then
-                    if jq --arg t "$tag" 'del(.inbounds[] | select(.tag==$t))' "$SINGBOX_FOLDER_PATH/sb.json" > "$tmpj" 2> /dev/null \
+                    if sbj_jq_write "$tmpj" --arg t "$tag" 'del(.inbounds[] | select(.tag==$t))' "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null \
                         && sbj_save "$tmpj" > /dev/null 2>&1; then
                         _inbound_added=0
                     else
@@ -13835,7 +13874,7 @@ _set_ws_cdn_proto() {
         fi
         # 再删 inbound / 端口文件：删 inbound 失败时回滚 ws_cdn 文件，避免「列表已关但 inbound 仍在」
         if _ws_cdn_proto_enabled "$p"; then
-            if ! jq --arg t "$tag" 'del(.inbounds[] | select(.tag==$t))' "$SINGBOX_FOLDER_PATH/sb.json" > "$tmpj" 2> /dev/null \
+            if ! sbj_jq_write "$tmpj" --arg t "$tag" 'del(.inbounds[] | select(.tag==$t))' "$SINGBOX_FOLDER_PATH/sb.json" 2> /dev/null \
                 || ! sbj_save "$tmpj"; then
                 rm -f "$tmpj" 2> /dev/null || true
                 local _ws_rb_fail=0
@@ -14413,11 +14452,11 @@ _rotate_reality_keypair() {
     printf '%s' "$_sid" | grep -qiE '^[0-9a-f]{8}$' || { red "❌ short_id 推导失败"; return 1; }
 
     # 3) 先改临时文件并校验，校验不过直接放弃（不动现网配置）
-    _tmpj="$SINGBOX_FOLDER_PATH/.sb.tmp"
-    jq --arg k "$_priv" --arg s "$_sid" '
+    _tmpj="$SINGBOX_FOLDER_PATH/.sb.tmp.$$"
+    sbj_jq_write "$_tmpj" --arg k "$_priv" --arg s "$_sid" '
         (.inbounds[] | select(.tag=="vless-reality-vision-sb") | .tls.reality.private_key) = $k
       | (.inbounds[] | select(.tag=="vless-reality-vision-sb") | .tls.reality.short_id) = [$s]
-    ' "$SINGBOX_FOLDER_PATH/sb.json" > "$_tmpj" || { rm -f "$_tmpj"; red "❌ 写入临时配置失败"; return 1; }
+    ' "$SINGBOX_FOLDER_PATH/sb.json" || { rm -f "$_tmpj"; red "❌ 写入临时配置失败"; return 1; }
     if ! "$SINGBOX_FOLDER_PATH/sing-box" check -c "$_tmpj" > /dev/null 2>&1; then
         rm -f "$_tmpj"
         red "❌ 新配置校验未通过，已放弃本次轮换（现网配置未改动）"
@@ -14568,9 +14607,9 @@ edit_identity_menu() {
                     yellow "已取消，UUID 未改动"; menu_pause; continue
                 fi
                 # 先在临时配置上按字段精确替换（不做全局子串 sed，避免短 UUID 误伤其他内容）并校验
-                _tmpj="$SINGBOX_FOLDER_PATH/.sb.tmp"
+                _tmpj="$SINGBOX_FOLDER_PATH/.sb.tmp.$$"
                 if [ -s "$SINGBOX_FOLDER_PATH/sb.json" ]; then
-                    if ! jq --arg old "$_old" --arg new "$_val" '
+                    if ! sbj_jq_write "$_tmpj" --arg old "$_old" --arg new "$_val" '
                         .inbounds = [ .inbounds[]? |
                           if (.tag // "") == "socks5-sb" then .
                           else
@@ -14583,7 +14622,7 @@ edit_identity_menu() {
                               else . end
                           end
                         ]
-                    ' "$SINGBOX_FOLDER_PATH/sb.json" > "$_tmpj"; then
+                    ' "$SINGBOX_FOLDER_PATH/sb.json"; then
                         rm -f "$_tmpj" 2> /dev/null
                         red "❌ 生成新配置失败，UUID 未修改"
                         menu_pause; continue
@@ -14716,23 +14755,23 @@ edit_identity_menu() {
                 fi
                 local _old_u=""
                 _old_u="$(jq -r '.inbounds[]? | select(.tag == "socks5-sb") | .users[0].username // empty' "$SINGBOX_FOLDER_PATH/sb.json" 2>/dev/null)"
-                if ! jq --arg u "$_val" \
+                if ! sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" --arg u "$_val" \
                     '(.inbounds[]? | select(.tag == "socks5-sb") | .users[0].username) = $u' \
-                    "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
-                    || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
-                    rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+                    "$SINGBOX_FOLDER_PATH/sb.json" \
+                    || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$"; then
+                    rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
                     red "❌ 写入 sb.json 失败，Socks5 用户名未修改"
                     menu_pause; continue
                 fi
                 if ! sb_write_atomic "$SINGBOX_FOLDER_PATH/socks5_user" "$_val" 600; then
-                    if jq --arg u "$_old_u" \
+                    if sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" --arg u "$_old_u" \
                         '(.inbounds[]? | select(.tag == "socks5-sb") | .users[0].username) = $u' \
-                        "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
-                        && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp" > /dev/null 2>&1; then
-                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+                        "$SINGBOX_FOLDER_PATH/sb.json" \
+                        && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" > /dev/null 2>&1; then
+                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
                         red "❌ 写入 socks5_user 文件失败，已回滚 sb.json 中的用户名"
                     else
-                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
                         red "❌ 写入 socks5_user 文件失败，且回滚 sb.json 中的用户名失败；请检查 sb.json 与 socks5_user 是否一致"
                     fi
                     menu_pause; continue
@@ -14756,23 +14795,23 @@ edit_identity_menu() {
                 fi
                 local _old_p=""
                 _old_p="$(jq -r '.inbounds[]? | select(.tag == "socks5-sb") | .users[0].password // empty' "$SINGBOX_FOLDER_PATH/sb.json" 2>/dev/null)"
-                if ! jq --arg p "$_val" \
+                if ! sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" --arg p "$_val" \
                     '(.inbounds[]? | select(.tag == "socks5-sb") | .users[0].password) = $p' \
-                    "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
-                    || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
-                    rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+                    "$SINGBOX_FOLDER_PATH/sb.json" \
+                    || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$"; then
+                    rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
                     red "❌ 写入 sb.json 失败，Socks5 密码未修改"
                     menu_pause; continue
                 fi
                 if ! sb_write_atomic "$SINGBOX_FOLDER_PATH/socks5_pass" "$_val" 600; then
-                    if jq --arg p "$_old_p" \
+                    if sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" --arg p "$_old_p" \
                         '(.inbounds[]? | select(.tag == "socks5-sb") | .users[0].password) = $p' \
-                        "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
-                        && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp" > /dev/null 2>&1; then
-                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+                        "$SINGBOX_FOLDER_PATH/sb.json" \
+                        && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" > /dev/null 2>&1; then
+                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
                         red "❌ 写入 socks5_pass 文件失败，已回滚 sb.json 中的密码"
                     else
-                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+                        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
                         red "❌ 写入 socks5_pass 文件失败，且回滚 sb.json 中的密码失败；请检查 sb.json 与 socks5_pass 是否一致"
                     fi
                     menu_pause; continue
@@ -15471,7 +15510,7 @@ rt_ensure_wireguard() {
         rt_mark_custom_warp || return 1
         return 0
     fi
-    jq '.endpoints = (.endpoints // []) + [{
+    sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" '.endpoints = (.endpoints // []) + [{
             type: "wireguard",
             tag: "wireguard-out",
             mtu: 1280,
@@ -15484,7 +15523,7 @@ rt_ensure_wireguard() {
                 allowed_ips: ["0.0.0.0/0", "::/0"],
                 reserved: [78, 135, 76]
             }]
-        }]' "$sbj" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp" || return 1
+        }]' "$sbj" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" || return 1
     rt_mark_custom_warp
 }
 
@@ -15493,18 +15532,18 @@ rt_ensure_rule_set() {
     local tag="$1" url
     url="$(rt_rule_set_url "$tag")"
     local sbj="$SINGBOX_FOLDER_PATH/sb.json"
-    jq --arg tag "$tag" --arg url "$url" '
+    sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" --arg tag "$tag" --arg url "$url" '
         .route.rule_set = (.route.rule_set // [])
         | if ([.route.rule_set[] | .tag] | index($tag)) == null then
             .route.rule_set += [{tag: $tag, type: "remote", format: "binary", url: $url, download_detour: "direct"}]
           else . end
-    ' "$sbj" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"
+    ' "$sbj" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$"
 }
 
 # 清理 route.rule_set 中已无规则引用的定义
 rt_remove_unused_rule_sets() {
     local sbj="$SINGBOX_FOLDER_PATH/sb.json"
-    jq '(
+    sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" '(
         . as $doc
         | ((($doc.route.rules // []) + ($doc.dns.rules // []))
            | map(recurse(.rules[]?))
@@ -15512,7 +15551,7 @@ rt_remove_unused_rule_sets() {
            | unique) as $used
         | $doc
         | .route.rule_set = [.route.rule_set[]? | select((.tag // "") as $t | ($used | index($t)) != null)]
-    )' "$sbj" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"
+    )' "$sbj" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$"
 }
 
 # 读取现有 resolve 规则的 DNS 策略（无则用 prefer_ipv6）
@@ -15708,7 +15747,7 @@ edit_protocol_proxy() {
         #（一条规则常挂多个协议，删整条会把同规则的其它协议一起改成直连）。
         # 若 route.final 是全局代理，仅摘掉后会回落到全局代理而不是直连，
         # 这时在同一份 jq 里补 direct 出站与 inbound=[协议] -> direct 显式规则（单次落盘）。
-        if ! jq --arg p "$_tag" --argjson add_direct "$_add_direct" '
+        if ! sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" --arg p "$_tag" --argjson add_direct "$_add_direct" '
             . as $doc
             | (if $add_direct == 1 and ([$doc.outbounds[]? | select(.tag == "direct")] | length) == 0
                then .outbounds = ([{"type": "direct", "tag": "direct"}] + ($doc.outbounds // []))
@@ -15725,13 +15764,13 @@ edit_protocol_proxy() {
             | .route.rules = $sniff
               + (if $add_direct == 1 then ($cleaned + [{inbound: [$p], outbound: "direct"}]) else $cleaned end)
               + $resolve
-        ' "$sbj" > "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null \
-            || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
-            rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+        ' "$sbj" 2> /dev/null \
+            || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$"; then
+            rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
             red "❌ 写入 sb.json 失败，配置未更新，请检查磁盘空间或权限。"
             menu_pause; return
         fi
-        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
         if ! sbrestart; then
             red "❌ 配置已更新，但服务重启失败，请检查上方提示/日志"
             menu_pause; return
@@ -15751,7 +15790,7 @@ edit_protocol_proxy() {
     fi
     # 同理：先把该协议从所有规则里摘掉（而不是把含有它的整条规则丢掉），
     # 再挂到目标代理上，避免同规则里的其它协议被静默改成直连
-    if jq --arg p "$_p" --arg proto "$_tag" '
+    if sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" --arg p "$_p" --arg proto "$_tag" '
         . as $doc
         | ($doc.route.rules // []) as $R
         | ($R | map(select(.action == "sniff"))) as $sniff
@@ -15770,15 +15809,15 @@ edit_protocol_proxy() {
                 ($cleaned + [{inbound: [$proto], outbound: $p}])
              end)
           + $resolve
-    ' "$sbj" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
-        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+    ' "$sbj" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$"; then
+        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
         if ! sbrestart; then
             red "❌ 配置已更新，但服务重启失败，请检查上方提示/日志"
             menu_pause; return
         fi
         green "✅ $_tag 已改用代理: $_p"
     else
-        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
         red "❌ 写入 sb.json 失败，配置未更新，请检查磁盘空间或权限。"
     fi
     menu_pause
@@ -15821,7 +15860,7 @@ add_rule_menu() {
     esac
 
     local sbj="$SINGBOX_FOLDER_PATH/sb.json"
-    local tmpj="$SINGBOX_FOLDER_PATH/.sb.tmp"
+    local tmpj="$SINGBOX_FOLDER_PATH/.sb.tmp.$$"
 
     if jq -e --arg tag "$rule_tag" \
         'any(.route.rules[]? | recurse(.rules[]?) | select(.rule_set != null) | .rule_set[]?; . == $tag)' \
@@ -15869,7 +15908,7 @@ add_rule_menu() {
         menu_pause; return
     fi
 
-    if ! jq --arg tag "$rule_tag" --arg out "$selected_out" '
+    if ! sbj_jq_write "$tmpj" --arg tag "$rule_tag" --arg out "$selected_out" '
         . as $doc
         | ($doc.route.rules // []) as $R
         | ($R | map(select(.action == "sniff"))) as $sniff
@@ -15884,7 +15923,7 @@ add_rule_menu() {
             .route.rules = $sniff + ($splits + [{rule_set: [$tag], outbound: $out}]
                 | sort_by(if .rule_set != null then 0 elif .inbound != null then 1 else 2 end)) + $resolve
           end
-    ' "$sbj" > "$tmpj" || ! sbj_save "$tmpj"; then
+    ' "$sbj" || ! sbj_save "$tmpj"; then
         rm -f "$tmpj" 2> /dev/null || true
         red "❌ 写入 sb.json 失败，分流规则未添加"
         menu_pause; return
@@ -15929,7 +15968,7 @@ delete_rule_menu() {
         "$SINGBOX_FOLDER_PATH/sb.json" > /dev/null 2>&1; then
         red "规则集 '${_tag}' 不存在或未在路由规则中使用"; menu_pause; return
     fi
-    if ! jq --arg tag "$_tag" '
+    if ! sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" --arg tag "$_tag" '
         def has_other_match:
             . as $r
             | ["inbound","ip_version","domain","domain_suffix","domain_keyword","domain_regex",
@@ -15957,9 +15996,9 @@ delete_rule_menu() {
         | $doc
         | .route.rules = $sniff + ([$splits[] | strip_rs($tag)]
             | sort_by(if .rule_set != null then 0 elif .inbound != null then 1 else 2 end)) + $resolve
-    ' "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
-        || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
-        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+    ' "$SINGBOX_FOLDER_PATH/sb.json" \
+        || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$"; then
+        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
         red "❌ 写入 sb.json 失败，规则集 '${_tag}' 未禁用"
         menu_pause
         return
@@ -16102,22 +16141,22 @@ add_socks5_proxy() {
     # 注意 username / password 只要有一个非空就要写入，不能只写「两者都有」的情况（否则凭据被静默丢弃）
     local _save_ok=1
     if [ -n "$_user" ] || [ -n "$_password" ]; then
-        jq --arg type "$_outbound_type" --arg tag "$_tag" --arg server "$_server" \
+        sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" --arg type "$_outbound_type" --arg tag "$_tag" --arg server "$_server" \
            --arg port "$_port" --arg user "$_user" --arg password "$_password" \
            '.outbounds = (.outbounds // []) + [
               ({type:$type, tag:$tag, server:$server, server_port:($port|tonumber)})
               + (if $user != "" then {username:$user} else {} end)
               + (if $password != "" then {"password":$password} else {} end)
             ]' \
-           "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp" || _save_ok=0
+           "$SINGBOX_FOLDER_PATH/sb.json" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" || _save_ok=0
     else
-        jq --arg type "$_outbound_type" --arg tag "$_tag" --arg server "$_server" \
+        sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" --arg type "$_outbound_type" --arg tag "$_tag" --arg server "$_server" \
            --arg port "$_port" \
            '.outbounds = (.outbounds // []) + [{"type":$type,"tag":$tag,"server":$server,"server_port":($port|tonumber)}]' \
-           "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp" || _save_ok=0
+           "$SINGBOX_FOLDER_PATH/sb.json" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" || _save_ok=0
     fi
     if [ "$_save_ok" != "1" ]; then
-        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
         red "❌ 写入 sb.json 失败，代理出站未添加"
         menu_pause
         return
@@ -16204,7 +16243,7 @@ delete_socks5_proxy() {
 
     # 原子完成：route.final 复位（若指向该出站）+ 删除出站 + 清理引用该出站的分流规则，
     # 任一步失败都不落盘，避免留下悬空引用或被部分修改的配置
-    if ! jq --arg tag "$_tag" '
+    if ! sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" --arg tag "$_tag" '
         . as $doc
         | ($doc.route.rules // []) as $R
         | ($R | map(select(.action == "sniff"))) as $sniff
@@ -16215,9 +16254,9 @@ delete_socks5_proxy() {
         | .outbounds = [.outbounds[]? | select(.tag != $tag) | if .detour == $tag then del(.detour) else . end]
         | .route.rules = $sniff + ([$splits[] | select(.outbound != $tag)]
             | sort_by(if .rule_set != null then 0 elif .inbound != null then 1 else 2 end)) + $resolve
-    ' "$SINGBOX_FOLDER_PATH/sb.json" > "$SINGBOX_FOLDER_PATH/.sb.tmp" \
-        || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
-        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+    ' "$SINGBOX_FOLDER_PATH/sb.json" \
+        || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$"; then
+        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
         red "❌ 写入 sb.json 失败，代理出站未删除"
         menu_pause
         return
@@ -16319,7 +16358,7 @@ attach_socks5_proxy() {
      fi
 
     # 移除该出站旧的 inbound 规则，并把本次附着的协议从其他 inbound 规则（含显式 direct）中摘除，再写入新规则
-    if jq --arg tag "$_tag" --argjson inbs "$_inbs" '
+    if sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" --arg tag "$_tag" --argjson inbs "$_inbs" '
         . as $doc
         | ($doc.route.rules // []) as $R
         | ($R | map(select(.action == "sniff"))) as $sniff
@@ -16339,7 +16378,7 @@ attach_socks5_proxy() {
           else
             .route.rules = $sniff + ($other + $cleaned) + $resolve
           end
-    ' "$sbj" > "$SINGBOX_FOLDER_PATH/.sb.tmp" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
+    ' "$sbj" && sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$"; then
         if ! sbrestart; then
             red "❌ 配置已更新，但服务重启失败，请查看上方提示/日志"
         else
@@ -16353,7 +16392,7 @@ attach_socks5_proxy() {
             yellow "⚠️ 以下协议未附着（已跳过）: ${_failed[*]}"
         fi
     else
-        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
         red "❌ 写入 sb.json 失败，配置未更新，请检查磁盘空间或权限。"
     fi
 }
@@ -16392,16 +16431,16 @@ set_global_outbound() {
     # 清空分流规则并让 final 指向代理，实现"所有流量走代理"
     _strat="$(rt_get_strategy)"
     [ -z "$_strat" ] && _strat="prefer_ipv6"
-    if ! jq --arg out "$_selected_out" --arg strat "$_strat" '
+    if ! sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" --arg out "$_selected_out" --arg strat "$_strat" '
         .route.final = $out
         | .route.rules = [{action: "resolve", strategy: $strat}]
-    ' "$sbj" > "$SINGBOX_FOLDER_PATH/.sb.tmp" || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
-        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+    ' "$sbj" || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$"; then
+        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
         red "❌ 写入 sb.json 失败，全局代理未设置"
         menu_pause; return
     fi
     # 分流规则已清空：顺带清掉不再被引用的远程 rule_set 定义（否则每次启动仍会下载/校验它们）
-    rt_remove_unused_rule_sets || rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+    rt_remove_unused_rule_sets || rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
     if ! sbrestart; then
         red "❌ 配置已更新，但服务重启失败，请查看上方提示/日志"
         menu_pause; return
@@ -16418,9 +16457,9 @@ restore_direct_outbound() {
 
     # 确保 direct 出站存在（不存在则插入到数组最前面）
     if ! jq -e '.outbounds[]? | select(.tag == "direct")' "$sbj" > /dev/null 2>&1; then
-        if ! jq '.outbounds = [{"type": "direct", "tag": "direct"}] + .outbounds' \
-            "$sbj" > "$SINGBOX_FOLDER_PATH/.sb.tmp" || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
-            rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+        if ! sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" '.outbounds = [{"type": "direct", "tag": "direct"}] + .outbounds' \
+            "$sbj" || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$"; then
+            rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
             red "❌ 写入 sb.json 失败，未恢复默认路由"
             menu_pause; return
         fi
@@ -16428,16 +16467,16 @@ restore_direct_outbound() {
 
     _strat="$(rt_get_strategy)"
     [ -z "$_strat" ] && _strat="prefer_ipv6"
-    if ! jq --arg strat "$_strat" '
+    if ! sbj_jq_write "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" --arg strat "$_strat" '
         .route.final = "direct"
         | .route.rules = [{action: "resolve", strategy: $strat}]
-    ' "$sbj" > "$SINGBOX_FOLDER_PATH/.sb.tmp" || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp"; then
-        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+    ' "$sbj" || ! sbj_save "$SINGBOX_FOLDER_PATH/.sb.tmp.$$"; then
+        rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
         red "❌ 写入 sb.json 失败，未恢复默认路由"
         menu_pause; return
     fi
     # 分流规则已清空：清掉不再被引用的远程 rule_set 定义
-    rt_remove_unused_rule_sets || rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp" 2> /dev/null
+    rt_remove_unused_rule_sets || rm -f "$SINGBOX_FOLDER_PATH/.sb.tmp.$$" 2> /dev/null
     if ! sbrestart; then
         red "❌ 配置已更新，但服务重启失败，请查看上方提示/日志"
         menu_pause; return
